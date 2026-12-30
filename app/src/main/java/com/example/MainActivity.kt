@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
@@ -46,6 +47,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -105,6 +107,8 @@ private fun MaxiAppRoot(
     var showSelfTest by rememberSaveable { mutableStateOf(false) }
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var permTick by remember { mutableIntStateOf(0) }
+    var micRequestedOnce by rememberSaveable { mutableStateOf(false) }
+    var notifRequestedOnce by rememberSaveable { mutableStateOf(false) }
     var rationalePrompt by remember { mutableStateOf<PermissionRationalePrompt?>(null) }
     var pendingToggleAfterPermission by remember { mutableStateOf<String?>(null) }
 
@@ -247,6 +251,17 @@ private fun MaxiAppRoot(
         }
     }
 
+    fun openAppDetailsSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}")
+            )
+            context.startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
     fun requestPermissionWithReason(key: String) {
         when (key) {
             "MIC" -> rationalePrompt = PermissionRationalePrompt(
@@ -268,11 +283,36 @@ private fun MaxiAppRoot(
     }
 
     fun proceedPermission(key: String) {
+        val activity = context as? Activity
         when (key) {
-            "MIC" -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            "MIC" -> {
+                val permanentlyDenied = micRequestedOnce &&
+                    activity != null &&
+                    !ActivityCompat.shouldShowRequestPermissionRationale(
+                        activity,
+                        Manifest.permission.RECORD_AUDIO
+                    )
+                if (permanentlyDenied) {
+                    openAppDetailsSettings()
+                } else {
+                    micRequestedOnce = true
+                    micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
             "NOTIF" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    val permanentlyDenied = notifRequestedOnce &&
+                        activity != null &&
+                        !ActivityCompat.shouldShowRequestPermissionRationale(
+                            activity,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        )
+                    if (permanentlyDenied) {
+                        openAppDetailsSettings()
+                    } else {
+                        notifRequestedOnce = true
+                        notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
             }
             "OVERLAY" -> {

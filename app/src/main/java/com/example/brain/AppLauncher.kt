@@ -143,7 +143,6 @@ object AppLauncher {
         "जेमनी" to "gemini",
         // Claude
         "क्लॉड" to "claude",
-        "क्लाउड" to "claude",
         "क्लौड" to "claude",
         // DeepSeek
         "डीप सीक" to "deepseek",
@@ -218,6 +217,16 @@ object AppLauncher {
     private val PUNCT_REGEX = Regex("[^\\p{L}\\p{M}\\p{N}\\s]")
     private val ZERO_WIDTH_REGEX = Regex("[\\u200B-\\u200D\\uFEFF]")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
+    // Single-pass word-boundary regex prevents short variants like "utube" from corrupting "youtube"
+    private val APP_PHRASE_LOOKUP: Map<String, String> = APP_PHRASE_MAP.toMap()
+    private val APP_PHRASE_REGEX = Regex(
+        "(?<![\\p{L}\\p{M}\\p{N}])(" +
+            APP_PHRASE_MAP
+                .map { it.first }
+                .sortedByDescending { it.length }
+                .joinToString("|") { Regex.escape(it) } +
+            ")(?![\\p{L}\\p{M}\\p{N}])"
+    )
 
     const val NOT_FOUND_MESSAGE = "Ye app phone mein nahi mili."
 
@@ -239,9 +248,10 @@ object AppLauncher {
             text = text.replace(wake, " ")
         }
 
-        // Replace Devanagari/STT app spellings (padded with spaces to avoid token gluing)
-        for ((variant, canonical) in APP_PHRASE_MAP) {
-            text = text.replace(variant, " $canonical ")
+        // Single-pass word-boundary replacement for Devanagari/STT app spellings
+        text = APP_PHRASE_REGEX.replace(text) { match ->
+            val canonical = APP_PHRASE_LOOKUP[match.value] ?: match.value
+            " $canonical "
         }
         text = text.replace(MULTI_SPACE_REGEX, " ").trim()
 

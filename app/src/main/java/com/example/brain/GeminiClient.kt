@@ -26,6 +26,7 @@ class GeminiClient {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -44,7 +45,7 @@ class GeminiClient {
             )
         }
 
-        val model = config.geminiModel.trim().ifBlank { ApiConfig.DEFAULT_GEMINI_MODEL }
+        val model = sanitizeModelName(config.geminiModel)
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
 
         try {
@@ -112,15 +113,7 @@ class GeminiClient {
                 }
 
                 val root = JSONObject(rawBody)
-                val candidates = root.optJSONArray("candidates")
-                val candidateText = candidates
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text", "")
-                    .orEmpty()
-                    .trim()
+                val candidateText = extractCandidateText(root)
 
                 if (candidateText.isEmpty()) {
                     return@withContext Result.failure(IllegalStateException("Gemini ne khali jawab diya."))
@@ -254,7 +247,7 @@ class GeminiClient {
             return@withContext Result.failure(IllegalStateException("Screenshot khali hai."))
         }
 
-        val model = config.geminiModel.trim().ifBlank { ApiConfig.DEFAULT_GEMINI_MODEL }
+        val model = sanitizeModelName(config.geminiModel)
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
 
         try {
@@ -317,14 +310,7 @@ class GeminiClient {
                 }
 
                 val root = JSONObject(rawBody)
-                val candidateText = root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text", "")
-                    .orEmpty()
-                    .trim()
+                val candidateText = extractCandidateText(root)
 
                 if (candidateText.isEmpty()) {
                     return@withContext Result.failure(IllegalStateException("Gemini vision ne khali jawab diya."))
@@ -360,7 +346,7 @@ class GeminiClient {
             )
         }
 
-        val model = config.geminiModel.trim().ifBlank { ApiConfig.DEFAULT_GEMINI_MODEL }
+        val model = sanitizeModelName(config.geminiModel)
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
 
         return try {
@@ -402,14 +388,7 @@ class GeminiClient {
                 }
 
                 val root = JSONObject(rawBody)
-                val candidateText = root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text", "")
-                    .orEmpty()
-                    .trim()
+                val candidateText = extractCandidateText(root)
 
                 if (candidateText.isEmpty()) {
                     return Result.failure(IllegalStateException("Gemini ne khali jawab diya."))
@@ -491,7 +470,38 @@ class GeminiClient {
         }
     }
 
+    private fun sanitizeModelName(raw: String): String {
+        val cleaned = raw.trim().removePrefix("models/").trim()
+        return if (cleaned.isNotEmpty() && MODEL_NAME_REGEX.matches(cleaned)) {
+            cleaned
+        } else {
+            ApiConfig.DEFAULT_GEMINI_MODEL
+        }
+    }
+
+    private fun extractCandidateText(root: JSONObject): String {
+        val parts = root.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?: return ""
+
+        val joined = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            // Skip internal reasoning/thought parts emitted by thinking models
+            if (part.optBoolean("thought", false)) continue
+            val text = part.optString("text", "")
+            if (text.isNotEmpty()) {
+                joined.append(text)
+            }
+        }
+        return joined.toString().trim()
+    }
+
     companion object {
+        private val MODEL_NAME_REGEX = Regex("^[a-zA-Z0-9._-]{1,80}$")
+
         private val SYSTEM_INSTRUCTION = """
             You are Maxi, a warm, friendly female personal voice assistant on Android.
             Normally keep replies to 1 to 3 short lines, natural, voice-friendly, with correct punctuation and NO emojis.

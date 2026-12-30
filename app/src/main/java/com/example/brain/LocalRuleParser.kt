@@ -17,6 +17,16 @@ object LocalRuleParser {
         val text = rawInput.trim().lowercase(Locale.ROOT)
         if (text.isEmpty()) return null
 
+        // Strictly blocked V1 safety items must run first before greetings/time/date/help
+        if (isStrictlyBlockedInV1(text)) {
+            return BrainResult(
+                reply = "Sorry, security ke liye OTP, Aadhaar, PAN, payment ya banking actions V1 me allowed nahi hain.",
+                intent = ParsedIntent(action = "blocked_v1", target = text),
+                rawIntentJson = """{"action":"blocked_v1","target":"","value":""}""",
+                source = "LOCAL_RULE"
+            )
+        }
+
         // Greetings
         if (text in setOf("hi", "hello", "hey", "hi maxi", "hello maxi", "hey maxi", "namaste", "namaste maxi")) {
             return BrainResult(
@@ -47,8 +57,8 @@ object LocalRuleParser {
             )
         }
 
-        // Time query (word-boundary check so words like timeout/timeline/runtime are not hijacked)
-        if (TIME_QUERY_REGEX.containsMatchIn(text) || text.contains("kitne baje")) {
+        // Time query (explicit time queries only so normal words/sentences are not hijacked)
+        if (TIME_QUERY_REGEX.containsMatchIn(text)) {
             val now = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
             return BrainResult(
                 reply = "Abhi $now ho rahe hain.",
@@ -59,7 +69,7 @@ object LocalRuleParser {
         }
 
         // Date query
-        if (text.contains("aaj ki date") || text.contains("aaj kya date") || text.contains("today's date") || text == "date" || text.contains("tarikh")) {
+        if (DATE_QUERY_REGEX.containsMatchIn(text)) {
             val today = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault()).format(Date())
             return BrainResult(
                 reply = "Aaj $today hai.",
@@ -70,7 +80,7 @@ object LocalRuleParser {
         }
 
         // Help / capabilities
-        if (text == "help" || text.contains("kya kar sakti ho") || text.contains("madad")) {
+        if (text == "help" || text == "madad" || text.contains("kya kar sakti ho") || text.contains("kya kya kar sakti")) {
             return BrainResult(
                 reply = "Main Hinglish mein baat kar sakti hu, time aur date bata sakti hu, YouTube/Chrome jaise apps open kar sakti hu, aur Screen Dekho ya YouTube comment reply mein help kar sakti hu.",
                 intent = ParsedIntent(action = "help"),
@@ -79,23 +89,14 @@ object LocalRuleParser {
             )
         }
 
-        // Strictly blocked V1 safety items
-        if (isStrictlyBlockedInV1(text)) {
-            return BrainResult(
-                reply = "Sorry, security ke liye OTP, Aadhaar, PAN, payment ya banking actions V1 me allowed nahi hain.",
-                intent = ParsedIntent(action = "blocked_v1", target = text),
-                rawIntentJson = """{"action":"blocked_v1","target":"","value":""}""",
-                source = "LOCAL_RULE"
-            )
-        }
-
         return null
     }
 
     private fun isStrictlyBlockedInV1(lower: String): Boolean {
-        val blocked = listOf("otp", "aadhaar", "aadhar", "pan card", "upi", "payment", "pay kar", "bank balance", "job apply")
-        return blocked.any { lower.contains(it) }
+        return BLOCKED_V1_REGEX.containsMatchIn(lower)
     }
 
-    private val TIME_QUERY_REGEX = Regex("\\b(time|samay)\\b")
+    private val BLOCKED_V1_REGEX = Regex("\\b(otp|aadhaar|aadhar|pan\\s+card|upi|payment|pay\\s+kar|bank\\s+balance|job\\s+apply)\\b")
+    private val TIME_QUERY_REGEX = Regex("^(time|samay)$|\\b(what'?s?\\s+the\\s+time|what\\s+time\\s+is\\s+it|current\\s+time|abhi\\s+kya\\s+time|time\\s+kya\\s+hua|kya\\s+time\\s+hua|kitne\\s+baje|samay\\s+kya)\\b")
+    private val DATE_QUERY_REGEX = Regex("^(date|tarikh)$|\\b(aaj\\s+ki\\s+date|aaj\\s+kya\\s+date|aaj\\s+ki\\s+tarikh|aaj\\s+kya\\s+tarikh|today'?s\\s+date|what\\s+is\\s+today'?s\\s+date)\\b")
 }

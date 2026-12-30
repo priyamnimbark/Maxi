@@ -54,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -123,6 +124,8 @@ import com.example.ui.theme.SoftWarmSurface
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 
@@ -157,15 +160,20 @@ fun HomeScreen(
     val focusRequester = remember { FocusRequester() }
     val uiScope = rememberCoroutineScope()
 
-    val todayLabel = remember {
-        SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date())
+    val todayKey = LocalDate.now()
+    val todayLabel = remember(todayKey) {
+        todayKey.format(DateTimeFormatter.ofPattern("EEEE, d MMMM", Locale.getDefault()))
     }
 
+    var previousMessageCount by remember { mutableIntStateOf(messages.size) }
     LaunchedEffect(messages.size) {
-        val lastIdx = listState.layoutInfo.totalItemsCount - 1
-        if (messages.isNotEmpty() && lastIdx >= 0) {
-            listState.animateScrollToItem(lastIdx)
+        if (messages.size > previousMessageCount) {
+            val lastIdx = listState.layoutInfo.totalItemsCount - 1
+            if (lastIdx >= 0) {
+                listState.animateScrollToItem(lastIdx)
+            }
         }
+        previousMessageCount = messages.size
     }
 
     val isListening = status is AssistantStatus.WakeListening || status is AssistantStatus.SttListening

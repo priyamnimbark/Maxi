@@ -81,6 +81,8 @@ class MaxiAssistantService : Service() {
     private var wakeStartInProgress = false
     @Volatile
     private var wakeFailedThisSession = false
+    @Volatile
+    private var isForegroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
@@ -158,14 +160,54 @@ class MaxiAssistantService : Service() {
         }
     }
 
+    private fun resolveEarlyExitFgType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+
+    private fun promoteForegroundSafely(fgType: Int): Boolean {
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(currentNotifText),
+                fgType
+            )
+            isForegroundStarted = true
+            true
+        } catch (e: Exception) {
+            isForegroundStarted = false
+            serviceScope.launch {
+                app.repository.log(
+                    LogCategory.ERROR,
+                    "startForeground failed (${e.javaClass.simpleName})",
+                    e.message ?: ""
+                )
+            }
+            false
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_SERVICE) {
-            serviceScope.launch {
-                app.securePrefs.setWakeWordEnabled(false)
-                app.securePrefs.setOverlayEnabled(false)
-                app.repository.log(LogCategory.SYSTEM, "MaxiAssistantService stopped from notification")
+            if (!isForegroundStarted) {
+                promoteForegroundSafely(resolveEarlyExitFgType())
             }
-            stopSelf()
+            serviceScope.launch {
+                try {
+                    app.securePrefs.setWakeWordEnabled(false)
+                    app.securePrefs.setOverlayEnabled(false)
+                    app.repository.log(LogCategory.SYSTEM, "MaxiAssistantService stopped from notification")
+                } finally {
+                    if (isForegroundStarted) {
+                        ServiceCompat.stopForeground(this@MaxiAssistantService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        isForegroundStarted = false
+                    }
+                    stopSelf()
+                }
+            }
             return START_NOT_STICKY
         }
 
@@ -179,16 +221,26 @@ class MaxiAssistantService : Service() {
 
         // Never keep a foreground service running if neither feature is enabled with permission
         if (!wantWakeWord && !canShowOverlay) {
+            if (intent?.action == ACTION_START_OR_SYNC && !isForegroundStarted) {
+                promoteForegroundSafely(resolveEarlyExitFgType())
+            }
             wakeEngine.release()
             removeOverlayMascot()
             serviceScope.launch {
-                app.repository.log(
-                    LogCategory.SYSTEM,
-                    "Service not started (toggle off or permission missing)",
-                    "wakeEnabled=${config.wakeWordEnabled} micPerm=$hasMicPerm | overlayEnabled=${config.overlayEnabled} overlayPerm=${Settings.canDrawOverlays(this@MaxiAssistantService)}"
-                )
+                try {
+                    app.repository.log(
+                        LogCategory.SYSTEM,
+                        "Service not started (toggle off or permission missing)",
+                        "wakeEnabled=${config.wakeWordEnabled} micPerm=$hasMicPerm | overlayEnabled=${config.overlayEnabled} overlayPerm=${Settings.canDrawOverlays(this@MaxiAssistantService)}"
+                    )
+                } finally {
+                    if (isForegroundStarted) {
+                        ServiceCompat.stopForeground(this@MaxiAssistantService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        isForegroundStarted = false
+                    }
+                    stopSelf()
+                }
             }
-            stopSelf()
             return START_NOT_STICKY
         }
 
@@ -204,21 +256,7 @@ class MaxiAssistantService : Service() {
             0
         }
 
-        try {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                buildNotification(currentNotifText),
-                fgType
-            )
-        } catch (e: Exception) {
-            serviceScope.launch {
-                app.repository.log(
-                    LogCategory.ERROR,
-                    "startForeground failed (${e.javaClass.simpleName})",
-                    e.message ?: ""
-                )
-            }
+        if (!promoteForegroundSafely(fgType)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -286,7 +324,7 @@ class MaxiAssistantService : Service() {
             app.coordinator.updateServiceStatus(AssistantStatus.Idle)
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -341,7 +379,9 @@ class MaxiAssistantService : Service() {
                         val runnable = Runnable {
                             if (!isDrag) {
                                 longPressTriggered = true
-                                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                if (app.securePrefs.getCurrentConfig().hapticFeedbackEnabled) {
+                                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                }
                                 // Long press: normal voice assistant (SpeechRecognizer hi-IN)
                                 app.coordinator.startVoiceCapture(trigger = "MASCOT_LONG_PRESS")
                             }
@@ -552,6 +592,7 @@ class MaxiAssistantService : Service() {
     }
 
     private fun updateNotification(text: String) {
+        if (!isForegroundStarted) return
         if (currentNotifText == text) return
         currentNotifText = text
         val nm = getSystemService(NotificationManager::class.java)
@@ -559,6 +600,7 @@ class MaxiAssistantService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundStarted = false
         wakeEngine.release()
         removeOverlayMascot()
         app.coordinator.onPauseWakeWord = null

@@ -194,6 +194,9 @@ class MaxiAssistantCoordinator(
     fun submitTypedText(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        activeTurnJob?.cancel()
+        speechInput.stop()
+        speechOutput.stop()
         onPauseWakeWord?.invoke()
         handleUserText(clean, trigger = "TEXT")
     }
@@ -702,7 +705,9 @@ class MaxiAssistantCoordinator(
             activeTurnJob?.cancel()
             activeTurnJob = scope.launch {
                 repository.addMessage(ChatSender.USER, text)
-                val launchResult = AppLauncher.openApp(context, appQuery)
+                val launchResult = withContext(Dispatchers.IO) {
+                    AppLauncher.openApp(context, appQuery)
+                }
                 if (launchResult.launched) {
                     updateExpression(_expressionState.value.activeStyle, MaxiExpression.HAPPY)
                     repository.log(
@@ -765,12 +770,8 @@ class MaxiAssistantCoordinator(
 
         activeTurnJob?.cancel()
         activeTurnJob = scope.launch {
+            val priorHistory = repository.getRecentMessages(8)
             repository.addMessage(ChatSender.USER, text)
-            repository.log(
-                LogCategory.SYSTEM,
-                "AppLauncher no match",
-                "trigger=$trigger | reason=not_open_command"
-            )
             _status.value = AssistantStatus.Thinking
 
             val config = prefs.getCurrentConfig()
@@ -801,16 +802,15 @@ class MaxiAssistantCoordinator(
                 )
             } else {
                 // 2. Fallback to Gemini Flash-Lite strict JSON (with separate style + emotion fields)
-                val history = repository.getRecentMessages(8)
                 repository.log(
                     LogCategory.AI,
                     "Calling Gemini (${config.geminiModel})",
-                    "style=${resolvedStyle.name} | input=$text"
+                    "style=${resolvedStyle.name} | trigger=$trigger"
                 )
                 geminiClient.chat(
                     config = config,
                     userText = text,
-                    history = history,
+                    history = priorHistory,
                     styleHint = resolvedStyle,
                     suggestedExpression = suggestedExpression
                 )

@@ -19,6 +19,7 @@ import com.example.voice.SherpaWakeWordEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -28,6 +29,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 enum class SelfTestStatus(val label: String) {
@@ -437,34 +440,58 @@ class SelfTestEngine(private val app: MaxiApplication) {
     private suspend fun checkAndroidHindiTts(): SelfTestCheckItem {
         val probe = withTimeoutOrNull(4000L) {
             suspendCancellableCoroutine<Pair<Int, Int>> { cont ->
-                var engine: TextToSpeech? = null
-                try {
-                    engine = TextToSpeech(context) { status ->
-                        val langStatus = if (status == TextToSpeech.SUCCESS) {
-                            try {
-                                engine?.isLanguageAvailable(Locale("hi", "IN"))
-                                    ?: TextToSpeech.LANG_MISSING_DATA
-                            } catch (_: Throwable) {
-                                TextToSpeech.LANG_NOT_SUPPORTED
-                            }
-                        } else {
+                val engineRef = AtomicReference<TextToSpeech?>(null)
+                val completed = AtomicBoolean(false)
+                val pendingStatus = AtomicReference<Int?>(null)
+
+                fun finishWith(status: Int) {
+                    if (!completed.compareAndSet(false, true)) return
+                    val tts = engineRef.getAndSet(null)
+                    val langStatus = if (status == TextToSpeech.SUCCESS && tts != null) {
+                        try {
+                            val hiLocale = Locale.Builder().setLanguage("hi").setRegion("IN").build()
+                            tts.isLanguageAvailable(hiLocale)
+                        } catch (_: Throwable) {
                             TextToSpeech.LANG_NOT_SUPPORTED
                         }
-                        try {
-                            engine?.shutdown()
-                        } catch (_: Throwable) {
+                    } else if (status == TextToSpeech.SUCCESS) {
+                        TextToSpeech.LANG_MISSING_DATA
+                    } else {
+                        TextToSpeech.LANG_NOT_SUPPORTED
+                    }
+                    try {
+                        tts?.shutdown()
+                    } catch (_: Throwable) {
+                    }
+                    if (cont.isActive) cont.resume(status to langStatus)
+                }
+
+                try {
+                    val created = TextToSpeech(context) { status ->
+                        // Store status before reading engineRef so an early synchronous callback never races
+                        pendingStatus.set(status)
+                        if (engineRef.get() != null) {
+                            val st = pendingStatus.getAndSet(null)
+                            if (st != null) finishWith(st)
                         }
-                        if (cont.isActive) cont.resume(status to langStatus)
+                    }
+                    engineRef.set(created)
+                    val earlyStatus = pendingStatus.getAndSet(null)
+                    if (earlyStatus != null) {
+                        finishWith(earlyStatus)
                     }
                     cont.invokeOnCancellation {
-                        try {
-                            engine?.shutdown()
-                        } catch (_: Throwable) {
+                        if (completed.compareAndSet(false, true)) {
+                            try {
+                                engineRef.getAndSet(null)?.shutdown()
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
                 } catch (_: Throwable) {
+                    completed.set(true)
                     try {
-                        engine?.shutdown()
+                        engineRef.getAndSet(null)?.shutdown()
                     } catch (_: Throwable) {
                     }
                     if (cont.isActive) cont.resume(TextToSpeech.ERROR to TextToSpeech.LANG_NOT_SUPPORTED)
@@ -556,6 +583,15 @@ class SelfTestEngine(private val app: MaxiApplication) {
             )
         } catch (t: Throwable) {
             Result.failure(t)
+        } finally {
+            try {
+                probeEngine.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                probeScope.cancel()
+            } catch (_: Throwable) {
+            }
         }
 
         // Restore original Wake Word flag unless dry-run crashed/failed

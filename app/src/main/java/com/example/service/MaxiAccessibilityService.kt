@@ -18,6 +18,7 @@ import com.example.brain.ScreenSnapshot
 import com.example.brain.ScreenTextNode
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -33,6 +34,8 @@ import kotlin.math.roundToInt
  * - Never clicks Send/Post buttons automatically.
  */
 class MaxiAccessibilityService : AccessibilityService() {
+
+    private val screenshotExecutor = Executors.newSingleThreadExecutor()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -58,6 +61,7 @@ class MaxiAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
+        screenshotExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -250,7 +254,7 @@ class MaxiAccessibilityService : AccessibilityService() {
         val root = resolveTargetRootWindow()
         val activePkg = root?.packageName?.toString().orEmpty()
         if (root != null) safeRecycle(root)
-        if (isSensitivePackage(activePkg)) {
+        if (activePkg.isBlank() || isSensitivePackage(activePkg)) {
             return Result.failure(IllegalStateException("Ye screen private hai, screenshot nahi liya."))
         }
 
@@ -258,7 +262,7 @@ class MaxiAccessibilityService : AccessibilityService() {
             try {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
-                    mainExecutor,
+                    screenshotExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(screenshot: ScreenshotResult) {
                             var hwBitmap: Bitmap? = null

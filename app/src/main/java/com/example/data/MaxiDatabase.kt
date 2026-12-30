@@ -33,7 +33,7 @@ data class LogEntryEntity(
 
 @Dao
 interface ChatMessageDao {
-    @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC, id ASC")
+    @Query("SELECT * FROM (SELECT * FROM chat_messages ORDER BY timestamp DESC, id DESC LIMIT 200) ORDER BY timestamp ASC, id ASC")
     fun observeAll(): Flow<List<ChatMessageEntity>>
 
     @Query("SELECT * FROM chat_messages ORDER BY timestamp DESC, id DESC LIMIT :limit")
@@ -53,6 +53,9 @@ interface LogEntryDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: LogEntryEntity): Long
+
+    @Query("DELETE FROM event_logs WHERE id NOT IN (SELECT id FROM event_logs ORDER BY timestamp DESC, id DESC LIMIT 300)")
+    suspend fun pruneOld()
 
     @Query("DELETE FROM event_logs")
     suspend fun clearAll()

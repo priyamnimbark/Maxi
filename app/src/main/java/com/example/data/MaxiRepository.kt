@@ -44,6 +44,7 @@ class MaxiRepository(
                 detail = detail
             )
         )
+        logDao.pruneOld()
     }
 
     suspend fun clearLogs() {
