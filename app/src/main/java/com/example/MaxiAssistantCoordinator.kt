@@ -3,6 +3,7 @@ package com.example
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import com.example.brain.AppLauncher
 import com.example.brain.GeminiClient
 import com.example.brain.LocalRuleParser
 import com.example.brain.ScreenCaptureResult
@@ -541,6 +542,26 @@ class MaxiAssistantCoordinator(
     private fun handleUserText(text: String, trigger: String) {
         if (isRegenerateCommand(text) && !_screenModeState.value.lastYoutubeParentComment.isNullOrBlank()) {
             regenerateYoutubeReply()
+            return
+        }
+
+        // Common app-open command handler for BOTH typed chat and voice transcript (checked BEFORE Gemini)
+        val appQuery = AppLauncher.extractAppQuery(text)
+        if (appQuery != null) {
+            activeTurnJob?.cancel()
+            activeTurnJob = scope.launch {
+                repository.addMessage(ChatSender.USER, text)
+                val launchResult = AppLauncher.openApp(context, appQuery)
+                repository.log(
+                    LogCategory.SYSTEM,
+                    "App open command",
+                    "trigger=$trigger | query=$appQuery | pkg=${launchResult.packageName ?: "none"} | launched=${launchResult.launched}"
+                )
+                // Show short Hinglish reply directly without any internal JSON in chat UI
+                repository.addMessage(ChatSender.MAXI, launchResult.replyText, TtsSource.NONE, null)
+                speakNotice(launchResult.replyText)
+                restoreIdleOrWake()
+            }
             return
         }
 
