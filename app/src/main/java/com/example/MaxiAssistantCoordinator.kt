@@ -4,8 +4,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import com.example.brain.AppLauncher
+import com.example.brain.ExpressionStyleEngine
+import com.example.brain.ExpressionStyleState
 import com.example.brain.GeminiClient
 import com.example.brain.LocalRuleParser
+import com.example.brain.MaxiExpression
+import com.example.brain.MaxiStyle
 import com.example.brain.ScreenCaptureResult
 import com.example.brain.ScreenModeState
 import com.example.brain.ScreenSnapshot
@@ -23,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +55,82 @@ class MaxiAssistantCoordinator(
     private val _screenModeState = MutableStateFlow(ScreenModeState())
     val screenModeState: StateFlow<ScreenModeState> = _screenModeState.asStateFlow()
 
+    // Live expression + talking style state shared by Home mascot and floating overlay mascot
+    private val _expressionState = MutableStateFlow(buildInitialExpressionState())
+    val expressionState: StateFlow<ExpressionStyleState> = _expressionState.asStateFlow()
+
+    private fun buildInitialExpressionState(): ExpressionStyleState {
+        val configured = MaxiStyle.fromString(prefs.getCurrentConfig().maxiStyle)
+        val effective = if (configured == MaxiStyle.AUTO) MaxiStyle.FRIENDLY else configured
+        val expr = if (configured == MaxiStyle.AUTO) MaxiExpression.NEUTRAL else ExpressionStyleEngine.defaultExpressionForStyle(configured)
+        val (_, isFallback) = ExpressionStyleEngine.resolveDrawableRes(context, expr)
+        return ExpressionStyleState(
+            expression = expr,
+            activeStyle = effective,
+            manualOverrideStyle = null,
+            isFallbackDrawable = isFallback
+        )
+    }
+
+    fun syncStyleFromSettings(styleName: String) {
+        val configured = MaxiStyle.fromString(styleName)
+        val effective = if (configured == MaxiStyle.AUTO) MaxiStyle.FRIENDLY else configured
+        val expr = if (configured == MaxiStyle.AUTO) MaxiExpression.NEUTRAL else ExpressionStyleEngine.defaultExpressionForStyle(configured)
+        val (_, isFallback) = ExpressionStyleEngine.resolveDrawableRes(context, expr)
+        _expressionState.value = ExpressionStyleState(
+            expression = expr,
+            activeStyle = effective,
+            manualOverrideStyle = null,
+            isFallbackDrawable = isFallback
+        )
+    }
+
+    private var neutralResetJob: Job? = null
+
+    private fun scheduleNeutralReset() {
+        neutralResetJob?.cancel()
+        neutralResetJob = scope.launch {
+            delay(4000L)
+            val currentStatus = _status.value
+            val currentExpr = _expressionState.value
+            val isActive = currentStatus is AssistantStatus.Thinking ||
+                currentStatus is AssistantStatus.Speaking
+            if (!isActive &&
+                currentExpr.expression != MaxiExpression.NEUTRAL &&
+                currentExpr.expression != MaxiExpression.THINKING
+            ) {
+                val (_, isFallback) = ExpressionStyleEngine.resolveDrawableRes(
+                    context,
+                    MaxiExpression.NEUTRAL
+                )
+                _expressionState.value = currentExpr.copy(
+                    expression = MaxiExpression.NEUTRAL,
+                    isFallbackDrawable = isFallback
+                )
+            }
+        }
+    }
+
+    private fun updateExpression(
+        style: MaxiStyle,
+        expression: MaxiExpression,
+        manualOverride: MaxiStyle? = _expressionState.value.manualOverrideStyle
+    ) {
+        val (_, isFallback) = ExpressionStyleEngine.resolveDrawableRes(context, expression)
+        val normalizedStyle = if (style == MaxiStyle.AUTO) MaxiStyle.FRIENDLY else style
+        _expressionState.value = ExpressionStyleState(
+            expression = expression,
+            activeStyle = normalizedStyle,
+            manualOverrideStyle = manualOverride,
+            isFallbackDrawable = isFallback
+        )
+        if (expression == MaxiExpression.NEUTRAL || expression == MaxiExpression.THINKING) {
+            neutralResetJob?.cancel()
+        } else {
+            scheduleNeutralReset()
+        }
+    }
+
     @Volatile
     var onPauseWakeWord: (() -> Unit)? = null
 
@@ -76,7 +157,7 @@ class MaxiAssistantCoordinator(
             scope.launch {
                 repository.log(LogCategory.STT, "Speech recognition ended", err)
                 _status.value = AssistantStatus.Error(err)
-                restoreIdleOrWake()
+                restoreIdleOrWake(preserveError = true)
             }
         }
     )
@@ -332,10 +413,7 @@ class MaxiAssistantCoordinator(
                     lastYoutubeReplyLanguage = analysis.replyLanguage
                 )
 
-                // First speak Hinglish meaning of the parent comment
-                speakNotice(analysis.meaningHinglish)
-
-                // Then insert reply via ACTION_SET_TEXT (never clicks Send/Post)
+                // Insert reply immediately while the reply box still has focus (never clicks Send/Post)
                 val inserted = withContext(Dispatchers.Main) {
                     MaxiAccessibilityService.instance?.fillReplyBoxText(
                         reply = analysis.reply,
@@ -353,6 +431,8 @@ class MaxiAssistantCoordinator(
                         statusNote = "Reply box me bhar diya hai. Send aap khud dabao.",
                         clipboardFallbackUsed = false
                     )
+                    // Speak Hinglish meaning of the parent comment
+                    speakNotice(analysis.meaningHinglish)
                 } else {
                     copyToClipboard(analysis.reply)
                     repository.log(
@@ -364,6 +444,7 @@ class MaxiAssistantCoordinator(
                         statusNote = "Auto-fill fail hua — reply clipboard pe copy ho gaya hai.",
                         clipboardFallbackUsed = true
                     )
+                    speakNotice(analysis.meaningHinglish)
                     speakNotice("Reply box auto-fill nahi hua, reply clipboard pe copy kar diya hai. Manually paste kar lo.")
                 }
                 restoreIdleOrWake()
@@ -381,38 +462,36 @@ class MaxiAssistantCoordinator(
                 )
                 speakNotice(reason)
                 _status.value = AssistantStatus.Error(reason)
-                restoreIdleOrWake()
+                restoreIdleOrWake(preserveError = true)
             }
         )
     }
 
     private suspend fun handleDekhoMode(snapshot: ScreenSnapshot) {
-        if (snapshot.combinedText.isBlank()) {
-            repository.log(
-                LogCategory.SYSTEM,
-                "Dekho Mode empty screen",
-                "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=empty"
-            )
-            val msg = "Is screen pe readable text nahi mila."
-            _screenModeState.value = ScreenModeState(statusNote = msg)
-            speakNotice(msg)
-            restoreIdleOrWake()
-            return
-        }
-
         val config = prefs.getCurrentConfig()
-        val summaryResult = geminiClient.summarizeScreen(
-            config = config,
-            packageName = snapshot.packageName,
-            visibleText = snapshot.combinedText
-        )
+        val trimmedText = snapshot.combinedText.trim()
+        val meaningfulWordCount = if (trimmedText.isEmpty()) {
+            0
+        } else {
+            trimmedText.split(WHITESPACE_SPLIT_REGEX).count { it.length >= 2 }
+        }
+        val textIsTooSparse = trimmedText.isEmpty() ||
+            trimmedText.length < 60 ||
+            meaningfulWordCount < 10
 
-        summaryResult.fold(
-            onSuccess = { summary ->
+        // Try fast text-only summary first when there is meaningful visible text
+        if (!textIsTooSparse) {
+            val summaryResult = geminiClient.summarizeScreen(
+                config = config,
+                packageName = snapshot.packageName,
+                visibleText = trimmedText
+            )
+            val summary = summaryResult.getOrNull()
+            if (!summary.isNullOrBlank()) {
                 repository.log(
                     LogCategory.AI,
                     "Dekho Mode summary ready",
-                    "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=success"
+                    "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=text_success"
                 )
                 _screenModeState.value = ScreenModeState(
                     isProcessing = false,
@@ -420,18 +499,90 @@ class MaxiAssistantCoordinator(
                 )
                 speakNotice(summary)
                 restoreIdleOrWake()
+                return
+            }
+            val textErr = summaryResult.exceptionOrNull()?.message ?: "Screen summary error"
+            repository.log(
+                LogCategory.ERROR,
+                "Dekho Mode text summary failed",
+                "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=text_failure"
+            )
+            _screenModeState.value = ScreenModeState(statusNote = textErr)
+            speakNotice(textErr)
+            _status.value = AssistantStatus.Error(textErr)
+            restoreIdleOrWake(preserveError = true)
+            return
+        }
+
+        // Accessibility text is too sparse/meaningless: fall back to on-demand screenshot + Gemini vision
+        repository.log(
+            LogCategory.SYSTEM,
+            "Dekho Mode screenshot fallback",
+            "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | textLen=${trimmedText.length}"
+        )
+        _screenModeState.value = _screenModeState.value.copy(
+            isProcessing = true,
+            statusNote = "Text kam mila — screenshot se dekh rahi hu..."
+        )
+
+        val shotResult = MaxiAccessibilityService.instance?.takeScreenshotBytes()
+            ?: Result.failure(IllegalStateException("Accessibility service unavailable"))
+
+        val shotBytes = shotResult.getOrNull()
+        if (shotBytes == null) {
+            val shotErr = shotResult.exceptionOrNull()?.message ?: "Screenshot failed"
+            repository.log(
+                LogCategory.ERROR,
+                "Dekho Mode screenshot failed",
+                "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=screenshot_failure"
+            )
+            val msg = if (shotErr.contains("private", ignoreCase = true)) {
+                "Ye screen private hai, main ise nahi padh sakti."
+            } else {
+                "Is screen se text ya screenshot nahi mil paya, isliye main andaza nahi laga sakti."
+            }
+            _screenModeState.value = ScreenModeState(statusNote = msg)
+            speakNotice(msg)
+            restoreIdleOrWake()
+            return
+        }
+
+        val visionResult = geminiClient.summarizeScreenWithImage(
+            config = config,
+            packageName = snapshot.packageName,
+            imageBytes = shotBytes,
+            hintText = trimmedText.take(400)
+        )
+        visionResult.fold(
+            onSuccess = { summary ->
+                repository.log(
+                    LogCategory.AI,
+                    "Dekho Mode vision summary ready",
+                    "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=vision_success"
+                )
+                _screenModeState.value = ScreenModeState(
+                    isProcessing = false,
+                    statusNote = "Screen vision summary bol di (save nahi hui)."
+                )
+                speakNotice(summary)
+                restoreIdleOrWake()
             },
             onFailure = { err ->
-                val reason = err.message ?: "Screen summary error"
+                val reason = err.message ?: "Gemini vision error"
                 repository.log(
                     LogCategory.ERROR,
-                    "Dekho Mode failed",
-                    "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=failure"
+                    "Dekho Mode vision failed",
+                    "pkg=${snapshot.packageName} | nodes=${snapshot.totalNodeCount} | status=vision_failure"
                 )
-                _screenModeState.value = ScreenModeState(statusNote = reason)
-                speakNotice(reason)
-                _status.value = AssistantStatus.Error(reason)
-                restoreIdleOrWake()
+                val msg = if (reason.contains("API key", ignoreCase = true)) {
+                    reason
+                } else {
+                    "Is screen se text ya screenshot nahi mil paya, isliye main andaza nahi laga sakti."
+                }
+                _screenModeState.value = ScreenModeState(statusNote = msg)
+                speakNotice(msg)
+                _status.value = AssistantStatus.Error(msg)
+                restoreIdleOrWake(preserveError = true)
             }
         )
     }
@@ -552,11 +703,21 @@ class MaxiAssistantCoordinator(
             activeTurnJob = scope.launch {
                 repository.addMessage(ChatSender.USER, text)
                 val launchResult = AppLauncher.openApp(context, appQuery)
-                repository.log(
-                    LogCategory.SYSTEM,
-                    "App open command",
-                    "trigger=$trigger | query=$appQuery | pkg=${launchResult.packageName ?: "none"} | launched=${launchResult.launched}"
-                )
+                if (launchResult.launched) {
+                    updateExpression(_expressionState.value.activeStyle, MaxiExpression.HAPPY)
+                    repository.log(
+                        LogCategory.SYSTEM,
+                        "AppLauncher matched app name: ${launchResult.displayName}",
+                        "trigger=$trigger | query=$appQuery | pkg=${launchResult.packageName ?: "unknown"}"
+                    )
+                } else {
+                    updateExpression(MaxiStyle.POLITE, MaxiExpression.CONFUSED)
+                    repository.log(
+                        LogCategory.SYSTEM,
+                        "AppLauncher no match",
+                        "trigger=$trigger | query=$appQuery | reason=not_installed_or_launch_failed"
+                    )
+                }
                 // Show short Hinglish reply directly without any internal JSON in chat UI
                 repository.addMessage(ChatSender.MAXI, launchResult.replyText, TtsSource.NONE, null)
                 speakNotice(launchResult.replyText)
@@ -565,10 +726,64 @@ class MaxiAssistantCoordinator(
             return
         }
 
+        // Manual talking style override command (persists for the current conversation)
+        val manualOverride = ExpressionStyleEngine.detectManualOverride(text)
+        if (manualOverride != null) {
+            activeTurnJob?.cancel()
+            activeTurnJob = scope.launch {
+                repository.addMessage(ChatSender.USER, text)
+                val newSessionOverride = if (manualOverride.style == MaxiStyle.AUTO) null else manualOverride.style
+                val effectiveAfter = if (manualOverride.style == MaxiStyle.AUTO) {
+                    val cfgStyle = MaxiStyle.fromString(prefs.getCurrentConfig().maxiStyle)
+                    if (cfgStyle == MaxiStyle.AUTO) MaxiStyle.FRIENDLY else cfgStyle
+                } else {
+                    manualOverride.style
+                }
+                updateExpression(
+                    style = effectiveAfter,
+                    expression = manualOverride.expression,
+                    manualOverride = newSessionOverride
+                )
+                repository.log(
+                    LogCategory.SYSTEM,
+                    "Style override applied",
+                    "style=${manualOverride.style.name} | emotion=${manualOverride.expression.name}"
+                )
+                val config = prefs.getCurrentConfig()
+                val usedSource = speechOutput.speak(
+                    text = manualOverride.replyHinglish,
+                    config = config,
+                    onStarted = { source -> _status.value = AssistantStatus.Speaking(source) },
+                    speechRate = ExpressionStyleEngine.ttsRateForStyle(effectiveAfter, manualOverride.expression),
+                    pitch = ExpressionStyleEngine.ttsPitchForStyle(effectiveAfter, manualOverride.expression)
+                )
+                repository.addMessage(ChatSender.MAXI, manualOverride.replyHinglish, usedSource, null)
+                restoreIdleOrWake()
+            }
+            return
+        }
+
         activeTurnJob?.cancel()
         activeTurnJob = scope.launch {
             repository.addMessage(ChatSender.USER, text)
+            repository.log(
+                LogCategory.SYSTEM,
+                "AppLauncher no match",
+                "trigger=$trigger | reason=not_open_command"
+            )
             _status.value = AssistantStatus.Thinking
+
+            val config = prefs.getCurrentConfig()
+            val configuredStyle = MaxiStyle.fromString(config.maxiStyle)
+            val sessionOverride = _expressionState.value.manualOverrideStyle
+            val (resolvedStyle, suggestedExpression) = ExpressionStyleEngine.resolveEffectiveStyle(
+                configuredStyle = configuredStyle,
+                sessionOverride = sessionOverride,
+                userInput = text
+            )
+
+            // Show THINKING expression while generating a reply
+            updateExpression(resolvedStyle, MaxiExpression.THINKING, sessionOverride)
 
             // 1. Check deterministic local rule parser first
             val localMatch = LocalRuleParser.parse(text)
@@ -578,22 +793,53 @@ class MaxiAssistantCoordinator(
                     "Local rule matched",
                     "action=${localMatch.intent?.action} | trigger=$trigger"
                 )
-                Result.success(localMatch)
+                Result.success(
+                    localMatch.copy(
+                        style = resolvedStyle.name,
+                        emotion = suggestedExpression.name
+                    )
+                )
             } else {
-                // 2. Fallback to Gemini Flash-Lite strict JSON intent
-                val config = prefs.getCurrentConfig()
+                // 2. Fallback to Gemini Flash-Lite strict JSON (with separate style + emotion fields)
                 val history = repository.getRecentMessages(8)
                 repository.log(
                     LogCategory.AI,
                     "Calling Gemini (${config.geminiModel})",
-                    "input=$text"
+                    "style=${resolvedStyle.name} | input=$text"
                 )
-                geminiClient.chat(config, text, history)
+                geminiClient.chat(
+                    config = config,
+                    userText = text,
+                    history = history,
+                    styleHint = resolvedStyle,
+                    suggestedExpression = suggestedExpression
+                )
             }
 
             result.fold(
                 onSuccess = { brain ->
-                    val intentInfo = brain.rawIntentJson
+                    val forcedStyle = when {
+                        sessionOverride != null && sessionOverride != MaxiStyle.AUTO -> sessionOverride
+                        configuredStyle != MaxiStyle.AUTO -> configuredStyle
+                        else -> null
+                    }
+                    val finalStyle = forcedStyle
+                        ?: MaxiStyle.fromString(brain.style).takeIf { it != MaxiStyle.AUTO }
+                        ?: resolvedStyle
+                    val finalEmotion = MaxiExpression.fromString(brain.emotion) ?: suggestedExpression
+
+                    updateExpression(finalStyle, finalEmotion, sessionOverride)
+
+                    val cleanReply = ExpressionStyleEngine.sanitizeVisibleReply(brain.reply)
+                        .ifBlank { brain.reply }
+
+                    if (brain.source == "GEMINI" && (brain.style != null || brain.emotion != null)) {
+                        repository.log(
+                            LogCategory.PARSER,
+                            "Expression & style parsed",
+                            "style=${finalStyle.name} | emotion=${finalEmotion.name}"
+                        )
+                    }
                     if (brain.source == "GEMINI" && brain.intent != null) {
                         repository.log(
                             LogCategory.PARSER,
@@ -602,25 +848,28 @@ class MaxiAssistantCoordinator(
                         )
                     }
                     if (brain.intent?.action == "stop_speaking") {
-                        repository.addMessage(ChatSender.MAXI, brain.reply, TtsSource.NONE, intentInfo)
+                        repository.addMessage(ChatSender.MAXI, cleanReply, TtsSource.NONE, null)
                         speechOutput.stop()
                         restoreIdleOrWake()
                         return@launch
                     }
 
-                    val config = prefs.getCurrentConfig()
                     val usedSource = speechOutput.speak(
-                        text = brain.reply,
+                        text = cleanReply,
                         config = config,
                         onStarted = { source ->
                             _status.value = AssistantStatus.Speaking(source)
-                        }
+                        },
+                        speechRate = ExpressionStyleEngine.ttsRateForStyle(finalStyle, finalEmotion),
+                        pitch = ExpressionStyleEngine.ttsPitchForStyle(finalStyle, finalEmotion)
                     )
-                    repository.addMessage(ChatSender.MAXI, brain.reply, usedSource, intentInfo)
+                    // Never show internal JSON, style tag, or emotion tag in chat UI
+                    repository.addMessage(ChatSender.MAXI, cleanReply, usedSource, null)
                     restoreIdleOrWake()
                 },
                 onFailure = { err ->
                     val msg = err.message ?: "Gemini response failed"
+                    updateExpression(MaxiStyle.SERIOUS, MaxiExpression.SERIOUS, sessionOverride)
                     repository.log(LogCategory.ERROR, "Assistant brain error", msg)
                     repository.addMessage(
                         ChatSender.MAXI,
@@ -629,31 +878,47 @@ class MaxiAssistantCoordinator(
                         null
                     )
                     _status.value = AssistantStatus.Error(msg)
-                    restoreIdleOrWake()
+                    restoreIdleOrWake(preserveError = true)
                 }
             )
         }
     }
 
-    private fun restoreIdleOrWake() {
+    private fun restoreIdleOrWake(preserveError: Boolean = false) {
         val wakeOn = isWakeWordActive?.invoke() == true
         if (wakeOn) {
-            _status.value = AssistantStatus.WakeListening
             onResumeWakeWord?.invoke()
-        } else if (prefs.getCurrentConfig().wakeWordEnabled) {
-            _status.value = AssistantStatus.ModelMissing
-        } else {
-            _status.value = AssistantStatus.Idle
+            if (!preserveError) {
+                _status.value = AssistantStatus.WakeListening
+            }
+        } else if (!preserveError) {
+            val wakeConfigured = prefs.getCurrentConfig().wakeWordEnabled
+            val modelReady = (context.applicationContext as? MaxiApplication)
+                ?.kwsModelManager?.modelInfo?.value?.isReady == true
+            _status.value = if (wakeConfigured && !modelReady) {
+                AssistantStatus.ModelMissing
+            } else {
+                AssistantStatus.Idle
+            }
+        }
+
+        val currentExpr = _expressionState.value.expression
+        if (currentExpr == MaxiExpression.THINKING) {
+            updateExpression(_expressionState.value.activeStyle, MaxiExpression.NEUTRAL)
+        } else if (currentExpr != MaxiExpression.NEUTRAL) {
+            scheduleNeutralReset()
         }
     }
 
     fun release() {
         activeTurnJob?.cancel()
+        neutralResetJob?.cancel()
         speechInput.release()
         speechOutput.shutdown()
     }
 
     companion object {
+        private val WHITESPACE_SPLIT_REGEX = Regex("\\s+")
         private val HANDLE_ONLY_REGEX = Regex("^@[a-zA-Z0-9._-]+$")
         private val COUNT_ONLY_REGEX = Regex("^[0-9.,]+\\s*[kKmMbB]?(\\s+(likes?|views?|replies?|comments?))?$")
         private val RELATIVE_TIME_REGEX = Regex("^\\d+\\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|week|weeks|mo|month|months|y|yr|year|years)\\s+ago(\\s*\\(edited\\))?$")

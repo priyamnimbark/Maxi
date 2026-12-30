@@ -60,7 +60,10 @@ class SecurePreferences(private val context: Context) {
             overlayXFraction = prefs.getFloat(KEY_OVERLAY_X_FRAC, 1.0f).coerceIn(0f, 1f),
             overlayYFraction = prefs.getFloat(KEY_OVERLAY_Y_FRAC, 0.35f).coerceIn(0f, 1f),
             kwsThreshold = prefs.getFloat(KEY_KWS_THRESHOLD, 0.25f),
-            kwsBoostScore = prefs.getFloat(KEY_KWS_BOOST, 1.5f)
+            kwsBoostScore = prefs.getFloat(KEY_KWS_BOOST, 1.5f),
+            maxiStyle = prefs.getString(KEY_MAXI_STYLE, "AUTO")?.ifBlank { "AUTO" } ?: "AUTO",
+            hapticFeedbackEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
+            reducedMotion = prefs.getBoolean(KEY_REDUCED_MOTION, false)
         )
     }
 
@@ -109,7 +112,48 @@ class SecurePreferences(private val context: Context) {
         _configFlow.value = readConfig()
     }
 
+    suspend fun setMaxiStyle(styleName: String) = withContext(Dispatchers.IO) {
+        prefs.edit().putString(KEY_MAXI_STYLE, styleName.ifBlank { "AUTO" }).apply()
+        _configFlow.value = readConfig()
+    }
+
+    suspend fun setHapticFeedbackEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, enabled).apply()
+        _configFlow.value = readConfig()
+    }
+
+    suspend fun setReducedMotion(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_REDUCED_MOTION, enabled).apply()
+        _configFlow.value = readConfig()
+    }
+
     fun getCurrentConfig(): ApiConfig = _configFlow.value
+
+    /**
+     * Verifies EncryptedSharedPreferences read/write integrity using an isolated dummy key.
+     * Never reads, modifies, or deletes any real API key.
+     */
+    suspend fun runSelfTestDummyRoundTrip(): Result<Unit> = withContext(Dispatchers.IO) {
+        val dummyKey = "__selftest_dummy_key"
+        val probeValue = "probe_${System.currentTimeMillis()}"
+        try {
+            prefs.edit().putString(dummyKey, probeValue).commit()
+            val readBack = prefs.getString(dummyKey, null)
+            if (readBack != probeValue) {
+                return@withContext Result.failure(
+                    IllegalStateException("Read-back value mismatch")
+                )
+            }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            try {
+                prefs.edit().remove(dummyKey).commit()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     companion object {
         private const val TAG = "SecurePreferences"
@@ -125,5 +169,8 @@ class SecurePreferences(private val context: Context) {
         private const val KEY_OVERLAY_Y_FRAC = "overlay_y_fraction"
         private const val KEY_KWS_THRESHOLD = "kws_threshold"
         private const val KEY_KWS_BOOST = "kws_boost"
+        private const val KEY_MAXI_STYLE = "maxi_style"
+        private const val KEY_HAPTIC_ENABLED = "haptic_feedback_enabled"
+        private const val KEY_REDUCED_MOTION = "reduced_motion"
     }
 }

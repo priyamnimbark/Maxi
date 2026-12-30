@@ -13,6 +13,16 @@ data class AppLaunchResult(
     val replyText: String
 )
 
+data class AppDryRunResult(
+    val command: String,
+    val expectedDisplayName: String,
+    val extractedQuery: String?,
+    val resolvedKnownApp: String?,
+    val installedPackage: String?,
+    val parserMatched: Boolean,
+    val appInstalled: Boolean
+)
+
 /**
  * Common command handler for opening installed apps via Hindi/Hinglish/English commands.
  * Queries launcher apps dynamically with ACTION_MAIN + CATEGORY_LAUNCHER (no QUERY_ALL_PACKAGES).
@@ -33,10 +43,10 @@ object AppLauncher {
     // Order longer/more specific names first (e.g. YouTube Studio before YouTube)
     private val KNOWN_APPS = listOf(
         KnownApp("YouTube Studio", listOf("youtube studio", "yt studio")),
-        KnownApp("YouTube", listOf("youtube", "yt")),
+        KnownApp("YouTube", listOf("youtube", "yt", "yutub", "yutube", "utube", "you tube", "u tube")),
         KnownApp("Chrome", listOf("chrome", "google chrome")),
-        KnownApp("WhatsApp", listOf("whatsapp", "whats app")),
-        KnownApp("Camera", listOf("camera")),
+        KnownApp("WhatsApp", listOf("whatsapp", "whats app", "whatsup", "watsapp")),
+        KnownApp("Camera", listOf("camera", "cam")),
         KnownApp("Instagram", listOf("instagram", "insta")),
         KnownApp("Meta AI", listOf("meta ai", "metaai")),
         KnownApp("ChatGPT", listOf("chatgpt", "chat gpt")),
@@ -52,30 +62,207 @@ object AppLauncher {
         "khol do",
         "chalu karo",
         "start karo",
+        "launch karo",
         "kholo",
         "chalao",
         "launch",
-        "open"
+        "open",
+        "chalu",
+        "start"
     )
 
-    private val FILLER_PREFIXES = setOf("maxi", "please", "pls", "zara", "jara", "bhai", "yaar", "hey", "ok", "okay", "the")
-    private val FILLER_SUFFIXES = setOf("please", "pls", "app", "ko", "zara", "jara")
-    private val NON_APP_WORDS = setOf("kya", "kaise", "kyu", "kyun", "kaun", "who", "what", "why", "how", "when", "where", "batao", "explain", "meaning", "matlab")
-    private val PUNCT_REGEX = Regex("[^\\p{L}\\p{N}\\s]")
+    // Long/unambiguous Devanagari + common Roman STT app phrases (longest first)
+    private val APP_PHRASE_MAP = listOf(
+        // YouTube Studio (must stay before YouTube)
+        "यूट्यूब स्टूडियो" to "youtube studio",
+        "यू ट्यूब स्टूडियो" to "youtube studio",
+        "युट्युब स्टूडियो" to "youtube studio",
+        "युट्यूब स्टूडियो" to "youtube studio",
+        "यूटूब स्टूडियो" to "youtube studio",
+        "यूटुब स्टूडियो" to "youtube studio",
+        "वाईटी स्टूडियो" to "youtube studio",
+        "वायटी स्टूडियो" to "youtube studio",
+        // YouTube & common hi-IN STT variants
+        "यूट्यूब" to "youtube",
+        "यू ट्यूब" to "youtube",
+        "युट्यूब" to "youtube",
+        "युट्युब" to "youtube",
+        "यूत्यूब" to "youtube",
+        "यूटूब" to "youtube",
+        "यू टूब" to "youtube",
+        "यूटुब" to "youtube",
+        "युटुब" to "youtube",
+        "यु ट्यूब" to "youtube",
+        "यु टुब" to "youtube",
+        "यूतूब" to "youtube",
+        "you tube" to "youtube",
+        "yutube" to "youtube",
+        "yutub" to "youtube",
+        "u tube" to "youtube",
+        "utube" to "youtube",
+        // WhatsApp
+        "व्हाट्सएप" to "whatsapp",
+        "व्हाट्सऐप" to "whatsapp",
+        "व्हाट्स ऐप" to "whatsapp",
+        "व्हाट्स अप" to "whatsapp",
+        "व्हाटसअप" to "whatsapp",
+        "वॉट्सऐप" to "whatsapp",
+        "वॉट्सएप" to "whatsapp",
+        "वाट्सएप" to "whatsapp",
+        "वाटसअप" to "whatsapp",
+        // Chrome
+        "गूगल क्रोम" to "chrome",
+        "क्रोम" to "chrome",
+        // Camera
+        "कैमरा" to "camera",
+        "केमरा" to "camera",
+        "कैमरे" to "camera",
+        // Instagram
+        "इंस्टाग्राम" to "instagram",
+        "इन्सटाग्राम" to "instagram",
+        "इंस्टा" to "instagram",
+        "इन्सटा" to "instagram",
+        // Meta AI
+        "मेटा एआई" to "meta ai",
+        "मेटा ए आई" to "meta ai",
+        "मेटाएआई" to "meta ai",
+        "मेटा आई" to "meta ai",
+        // ChatGPT
+        "चैट जीपीटी" to "chatgpt",
+        "चैटजीपीटी" to "chatgpt",
+        "चेट जीपीटी" to "chatgpt",
+        "चेटजीपीटी" to "chatgpt",
+        "चाट जीपीटी" to "chatgpt",
+        "चाटजीपीटी" to "chatgpt",
+        // Gemini
+        "गूगल जेमिनी" to "gemini",
+        "जेमिनाई" to "gemini",
+        "जैमिनाई" to "gemini",
+        "जेमिनी" to "gemini",
+        "जैमिनी" to "gemini",
+        "जेमनी" to "gemini",
+        // Claude
+        "क्लॉड" to "claude",
+        "क्लाउड" to "claude",
+        "क्लौड" to "claude",
+        // DeepSeek
+        "डीप सीक" to "deepseek",
+        "डीपसीक" to "deepseek",
+        "डिप सीक" to "deepseek",
+        "डिपसीक" to "deepseek",
+        "डीपसिक" to "deepseek",
+        // GitHub
+        "गिट हब" to "github",
+        "गिटहब" to "github",
+        "गीट हब" to "github",
+        "गीटहब" to "github"
+    )
+
+    // Devanagari wake/name variants stripped before command extraction
+    private val WAKE_WORD_DEVANAGARI = listOf(
+        "मैक्सी", "मेक्सी", "मॅक्सी", "मैक्सि", "मेक्सि", "मक्सी", "माक्सी"
+    )
+
+    // Devanagari action phrase normalization (longest first, matched as whole words/phrases)
+    private val ACTION_PHRASE_MAP = listOf(
+        "ओपन कर दो" to "open karo",
+        "ओपन करो" to "open karo",
+        "ओपन कर" to "open karo",
+        "चालू कर दो" to "chalu karo",
+        "चालू करो" to "chalu karo",
+        "चालू कर" to "chalu karo",
+        "स्टार्ट कर दो" to "start karo",
+        "स्टार्ट करो" to "start karo",
+        "स्टार्ट कर" to "start karo",
+        "लॉन्च कर दो" to "launch karo",
+        "लॉन्च करो" to "launch karo",
+        "खोल दीजिए" to "khol do",
+        "खोल दो" to "khol do",
+        "खोल दे" to "khol do",
+        "खोलिए" to "kholo",
+        "खोलना" to "kholo",
+        "खोलो" to "kholo",
+        "चलाओ" to "chalao",
+        "ओपन" to "open",
+        "चालू" to "chalu",
+        "स्टार्ट" to "start",
+        "लॉन्च" to "launch",
+        "करो" to "karo",
+        "खोल" to "kholo"
+    )
+
+    // Devanagari filler words normalized to Roman equivalents
+    private val FILLER_PHRASE_MAP = listOf(
+        "प्लीज़" to "please",
+        "प्लीज" to "please",
+        "ज़रा" to "zara",
+        "जरा" to "zara",
+        "भाई" to "bhai",
+        "यार" to "yaar",
+        "ओके" to "ok",
+        "हे" to "hey",
+        "ऐप" to "app",
+        "एप" to "app",
+        "जी" to "ji",
+        "को" to "ko"
+    )
+
+    private val FILLER_PREFIXES = setOf("maxi", "please", "pls", "zara", "jara", "bhai", "yaar", "hey", "ok", "okay", "the", "ji")
+    private val FILLER_SUFFIXES = setOf("please", "pls", "app", "ko", "zara", "jara", "ji")
+    private val NON_APP_WORDS = setOf(
+        "kya", "kaise", "kyu", "kyun", "kaun", "who", "what", "why", "how", "when", "where",
+        "batao", "explain", "meaning", "matlab",
+        "क्या", "कैसे", "क्यों", "कौन", "बताओ", "मतलब"
+    )
+    // Preserve \p{M} combining marks so Devanagari matras/virama/anusvara stay intact!
+    private val PUNCT_REGEX = Regex("[^\\p{L}\\p{M}\\p{N}\\s]")
+    private val ZERO_WIDTH_REGEX = Regex("[\\u200B-\\u200D\\uFEFF]")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
 
     const val NOT_FOUND_MESSAGE = "Ye app phone mein nahi mili."
 
     /**
-     * Extracts the target app name if input matches an open-app command, otherwise returns null.
-     * Supports app name either before or after the action phrase.
+     * Normalizes Hindi (Devanagari), Hinglish, and English voice/text input
+     * into a clean lowercase command string with wake words stripped.
      */
-    fun extractAppQuery(rawInput: String): String? {
-        val cleaned = rawInput
+    fun normalizeCommandText(rawInput: String): String {
+        var text = rawInput
+            .replace(ZERO_WIDTH_REGEX, "")
             .lowercase(Locale.ROOT)
             .replace(PUNCT_REGEX, " ")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
+        if (text.isEmpty()) return ""
+
+        // Strip glued or spaced Devanagari wake words
+        for (wake in WAKE_WORD_DEVANAGARI) {
+            text = text.replace(wake, " ")
+        }
+
+        // Replace Devanagari/STT app spellings (padded with spaces to avoid token gluing)
+        for ((variant, canonical) in APP_PHRASE_MAP) {
+            text = text.replace(variant, " $canonical ")
+        }
+        text = text.replace(MULTI_SPACE_REGEX, " ").trim()
+
+        // Strip Roman "maxi", Devanagari action phrases & fillers on word boundaries
+        var padded = " $text ".replace(" maxi ", " ")
+        for ((dev, roman) in ACTION_PHRASE_MAP) {
+            padded = padded.replace(" $dev ", " $roman ")
+        }
+        for ((dev, roman) in FILLER_PHRASE_MAP) {
+            padded = padded.replace(" $dev ", " $roman ")
+        }
+
+        return padded.replace(MULTI_SPACE_REGEX, " ").trim()
+    }
+
+    /**
+     * Extracts the target app name if input matches an open-app command, otherwise returns null.
+     * Supports Devanagari Hindi, Hinglish, and English with app name before or after action word.
+     */
+    fun extractAppQuery(rawInput: String): String? {
+        val cleaned = normalizeCommandText(rawInput)
         if (cleaned.isEmpty()) return null
 
         val stripped = stripEdgeFillers(cleaned)
@@ -169,6 +356,64 @@ object AppLauncher {
                 replyText = NOT_FOUND_MESSAGE
             )
         }
+    }
+
+    /**
+     * Dry-run match only for Self-Test: tests command parsing and launcher package lookup
+     * without launching any app on the phone.
+     */
+    fun dryRunMatch(
+        context: Context,
+        command: String,
+        expectedDisplayName: String
+    ): AppDryRunResult {
+        val extracted = extractAppQuery(command)
+        if (extracted.isNullOrBlank()) {
+            return AppDryRunResult(
+                command = command,
+                expectedDisplayName = expectedDisplayName,
+                extractedQuery = null,
+                resolvedKnownApp = null,
+                installedPackage = null,
+                parserMatched = false,
+                appInstalled = false
+            )
+        }
+
+        val queryNormalized = normalizeKey(extracted)
+        val knownApp = findKnownApp(queryNormalized)
+        val parserMatched = knownApp?.displayName.equals(expectedDisplayName, ignoreCase = true)
+
+        val candidateKeys = buildList {
+            if (knownApp != null) {
+                add(normalizeKey(knownApp.displayName))
+                knownApp.aliases.forEach { add(normalizeKey(it)) }
+            } else {
+                add(queryNormalized)
+            }
+        }.distinct()
+
+        val phraseAliases = knownApp?.aliases
+            ?.map { it.lowercase(Locale.ROOT).trim() }
+            ?: listOf(extracted.lowercase(Locale.ROOT).trim())
+
+        val installedApps = queryLauncherApps(context.packageManager)
+        val match = findBestInstalledMatch(
+            installedApps = installedApps,
+            candidateKeys = candidateKeys,
+            phraseAliases = phraseAliases,
+            isYouTubeBase = knownApp?.displayName == "YouTube"
+        )
+
+        return AppDryRunResult(
+            command = command,
+            expectedDisplayName = expectedDisplayName,
+            extractedQuery = extracted,
+            resolvedKnownApp = knownApp?.displayName,
+            installedPackage = match?.packageName,
+            parserMatched = parserMatched,
+            appInstalled = match != null
+        )
     }
 
     private fun findKnownApp(queryNormalized: String): KnownApp? {

@@ -47,8 +47,8 @@ object LocalRuleParser {
             )
         }
 
-        // Time query
-        if (text.contains("time") || text.contains("samay") || text.contains("kitne baje")) {
+        // Time query (word-boundary check so words like timeout/timeline/runtime are not hijacked)
+        if (TIME_QUERY_REGEX.containsMatchIn(text) || text.contains("kitne baje")) {
             val now = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
             return BrainResult(
                 reply = "Abhi $now ho rahe hain.",
@@ -72,7 +72,7 @@ object LocalRuleParser {
         // Help / capabilities
         if (text == "help" || text.contains("kya kar sakti ho") || text.contains("madad")) {
             return BrainResult(
-                reply = "Phase 1 me main tumse Hinglish me baat kar sakti hu, time aur date bata sakti hu. Device controls Phase 2 me aur WhatsApp/Call Phase 3 me enable honge.",
+                reply = "Main Hinglish mein baat kar sakti hu, time aur date bata sakti hu, YouTube/Chrome jaise apps open kar sakti hu, aur Screen Dekho ya YouTube comment reply mein help kar sakti hu.",
                 intent = ParsedIntent(action = "help"),
                 rawIntentJson = """{"action":"help","target":"","value":""}""",
                 source = "LOCAL_RULE"
@@ -96,4 +96,6 @@ object LocalRuleParser {
         val blocked = listOf("otp", "aadhaar", "aadhar", "pan card", "upi", "payment", "pay kar", "bank balance", "job apply")
         return blocked.any { lower.contains(it) }
     }
+
+    private val TIME_QUERY_REGEX = Regex("\\b(time|samay)\\b")
 }

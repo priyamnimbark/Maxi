@@ -19,7 +19,9 @@ class SpeechOutputManager(
     suspend fun speak(
         text: String,
         config: ApiConfig,
-        onStarted: (TtsSource) -> Unit
+        onStarted: (TtsSource) -> Unit,
+        speechRate: Float = 1.0f,
+        pitch: Float = 1.0f
     ): TtsSource {
         stop()
         val hasAzure = config.azureSpeechKey.isNotBlank() && config.azureRegion.isNotBlank()
@@ -45,7 +47,7 @@ class SpeechOutputManager(
         }
 
         onStarted(TtsSource.ANDROID)
-        androidTts.speak(text)
+        androidTts.speak(text, speechRate = speechRate, pitch = pitch)
         return TtsSource.ANDROID
     }
 

@@ -3,17 +3,24 @@ package com.example.service
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.example.brain.ScreenCaptureResult
 import com.example.brain.ScreenSnapshot
 import com.example.brain.ScreenTextNode
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * On-demand AccessibilityService for Maxi AI Screen Understanding.
@@ -228,6 +235,104 @@ class MaxiAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Captures a single on-demand screenshot in memory (API 30+ only, user tap only).
+     * Never writes to disk, Room, or logs. Refuses sensitive banking/payment/auth apps.
+     */
+    suspend fun takeScreenshotBytes(): Result<ByteArray> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Result.failure(
+                UnsupportedOperationException("Screenshot fallback Android 11+ par hi available hai.")
+            )
+        }
+
+        // Re-check active foreground app before taking any screenshot
+        val root = resolveTargetRootWindow()
+        val activePkg = root?.packageName?.toString().orEmpty()
+        if (root != null) safeRecycle(root)
+        if (isSensitivePackage(activePkg)) {
+            return Result.failure(IllegalStateException("Ye screen private hai, screenshot nahi liya."))
+        }
+
+        return suspendCancellableCoroutine { cont ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            var hwBitmap: Bitmap? = null
+                            var softBitmap: Bitmap? = null
+                            var scaledBitmap: Bitmap? = null
+                            val buffer = screenshot.hardwareBuffer
+                            try {
+                                hwBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                    ?: throw IllegalStateException("HardwareBuffer bitmap wrap failed")
+                                softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                    ?: throw IllegalStateException("Software bitmap copy failed")
+
+                                val maxDim = max(softBitmap.width, softBitmap.height)
+                                val outputBitmap = if (maxDim > MAX_SCREENSHOT_DIMENSION) {
+                                    val ratio = MAX_SCREENSHOT_DIMENSION.toFloat() / maxDim.toFloat()
+                                    val targetW = (softBitmap.width * ratio).roundToInt().coerceAtLeast(1)
+                                    val targetH = (softBitmap.height * ratio).roundToInt().coerceAtLeast(1)
+                                    scaledBitmap = Bitmap.createScaledBitmap(softBitmap, targetW, targetH, true)
+                                    scaledBitmap
+                                } else {
+                                    softBitmap
+                                }
+
+                                val out = ByteArrayOutputStream()
+                                val compressed = outputBitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                                if (!compressed || out.size() == 0) {
+                                    throw IllegalStateException("JPEG compression failed")
+                                }
+                                if (cont.isActive) {
+                                    cont.resume(Result.success(out.toByteArray()))
+                                }
+                            } catch (t: Throwable) {
+                                if (cont.isActive) {
+                                    cont.resume(Result.failure(t))
+                                }
+                            } finally {
+                                try {
+                                    scaledBitmap?.let { if (it !== softBitmap) it.recycle() }
+                                } catch (_: Throwable) {
+                                }
+                                try {
+                                    softBitmap?.recycle()
+                                } catch (_: Throwable) {
+                                }
+                                try {
+                                    hwBitmap?.recycle()
+                                } catch (_: Throwable) {
+                                }
+                                try {
+                                    buffer.close()
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) {
+                                cont.resume(
+                                    Result.failure(
+                                        IllegalStateException("Screenshot failed (code=$errorCode)")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                if (cont.isActive) {
+                    cont.resume(Result.failure(t))
+                }
+            }
+        }
+    }
+
     private fun findEditableNode(
         root: AccessibilityNodeInfo,
         requireFocused: Boolean
@@ -364,6 +469,7 @@ class MaxiAccessibilityService : AccessibilityService() {
         const val YOUTUBE_PACKAGE = "com.google.android.youtube"
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         const val MAX_TOTAL_CHARS = 4000
+        private const val MAX_SCREENSHOT_DIMENSION = 1024
         private const val MAX_NODES = 400
         private const val MAX_TRAVERSAL_DEPTH = 40
         private val WHITESPACE_REGEX = Regex("\\s+")

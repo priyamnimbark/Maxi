@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- maxi_logo.png is 1600x1600 with ~11% transparent margin, so 78dp keeps full face/bow inside 66dp safe zone without stretching -->
     <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/ic_maxi_mascot_clean"
+        android:width="78dp"
+        android:height="78dp"
+        android:drawable="@drawable/maxi_logo"
         android:gravity="center" />
 </layer-list>

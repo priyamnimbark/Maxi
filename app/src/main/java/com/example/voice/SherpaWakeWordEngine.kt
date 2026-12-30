@@ -112,6 +112,73 @@ class SherpaWakeWordEngine(
         }
     }
 
+    /**
+     * Crash-safe dry-run init check for Self-Test: creates KeywordSpotter without starting
+     * AudioRecord and immediately releases native resources.
+     */
+    fun dryRunInitCheck(
+        modelInfo: KwsModelInfo,
+        boostScore: Float,
+        threshold: Float
+    ): Result<String> {
+        val fileChecks = buildModelDiagnostics(modelInfo)
+        val missing = fileChecks.filter { !it.second }
+        if (!modelInfo.isReady || missing.isNotEmpty()) {
+            val missingNames = missing.joinToString(", ") { it.first }
+            return Result.failure(IllegalStateException("Missing model files: $missingNames"))
+        }
+
+        var testSpotter: KeywordSpotter? = null
+        var testStream: OnlineStream? = null
+        return try {
+            val config = KeywordSpotterConfig(
+                featConfig = FeatureConfig(
+                    sampleRate = SAMPLE_RATE,
+                    featureDim = FEATURE_DIM
+                ),
+                modelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = modelInfo.encoderFile,
+                        decoder = modelInfo.decoderFile,
+                        joiner = modelInfo.joinerFile
+                    ),
+                    tokens = modelInfo.tokensFile,
+                    numThreads = 2,
+                    debug = false,
+                    provider = "cpu",
+                    modelType = MODEL_TYPE
+                ),
+                maxActivePaths = 4,
+                numTrailingBlanks = 1,
+                keywordsScore = boostScore,
+                keywordsThreshold = threshold,
+                keywordsFile = modelInfo.keywordsFile
+            )
+            testSpotter = KeywordSpotter(assetManager = null, config = config)
+            testStream = testSpotter.createStream()
+            val sizesMb = modelInfo.totalSizeBytes / (1024f * 1024f)
+            Result.success(
+                String.format(
+                    java.util.Locale.US,
+                    "KeywordSpotter init OK (%.1f MB, %s)",
+                    sizesMb,
+                    MODEL_TYPE
+                )
+            )
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(formatThrowable(t), t))
+        } finally {
+            try {
+                testStream?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                testSpotter?.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun buildModelDiagnostics(info: KwsModelInfo): List<Triple<String, Boolean, String>> {
         fun check(label: String, path: String?): Triple<String, Boolean, String> {
             if (path.isNullOrBlank()) return Triple(label, false, "path empty")
@@ -175,17 +242,28 @@ class SherpaWakeWordEngine(
                                 AudioFormat.ENCODING_PCM_16BIT,
                                 bufferSize
                             )
-                        } catch (e: Exception) {
-                            onStatusLog("AudioRecord create FAILED", "${e.javaClass.simpleName}: ${e.message}")
-                            onEngineError("AudioRecord create fail: ${e.message ?: e.javaClass.simpleName}")
+                        } catch (t: Throwable) {
+                            val err = formatThrowable(t)
+                            Log.e(TAG, "AudioRecord create failed: $err", t)
+                            onStatusLog("AudioRecord create FAILED", err)
+                            onEngineError("AudioRecord create fail: ${t.message ?: t.javaClass.simpleName}")
                             running.set(false)
                             return@launch
                         }
-                        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                            val stCode = rec.state
-                            rec.release()
-                            onStatusLog("AudioRecord init FAILED", "state=$stCode, bufferSize=$bufferSize")
-                            onEngineError("AudioRecord initialize nahi hua (state=$stCode, mic busy ya permission missing).")
+                        val initState = try {
+                            rec.state
+                        } catch (t: Throwable) {
+                            val err = formatThrowable(t)
+                            safeReleaseAudio(rec)
+                            onStatusLog("AudioRecord state check FAILED", err)
+                            onEngineError("AudioRecord state error: ${t.message ?: t.javaClass.simpleName}")
+                            running.set(false)
+                            return@launch
+                        }
+                        if (initState != AudioRecord.STATE_INITIALIZED) {
+                            safeReleaseAudio(rec)
+                            onStatusLog("AudioRecord init FAILED", "state=$initState, bufferSize=$bufferSize")
+                            onEngineError("AudioRecord initialize nahi hua (state=$initState, mic busy ya permission missing).")
                             running.set(false)
                             return@launch
                         }
@@ -196,16 +274,26 @@ class SherpaWakeWordEngine(
                                 "AudioRecord started SUCCESS",
                                 "sampleRate=$SAMPLE_RATE Hz, mono PCM16, bufferSize=$bufferSize bytes, recordingState=${rec.recordingState}"
                             )
-                        } catch (e: Exception) {
-                            rec.release()
-                            onStatusLog("AudioRecord startRecording FAILED", "${e.javaClass.simpleName}: ${e.message}")
-                            onEngineError("AudioRecord start fail: ${e.message ?: e.javaClass.simpleName}")
+                        } catch (t: Throwable) {
+                            val err = formatThrowable(t)
+                            safeReleaseAudio(rec)
+                            Log.e(TAG, "AudioRecord startRecording failed: $err", t)
+                            onStatusLog("AudioRecord startRecording FAILED", err)
+                            onEngineError("AudioRecord start fail: ${t.message ?: t.javaClass.simpleName}")
                             running.set(false)
                             return@launch
                         }
                     }
 
-                    val readCount = audioRecord.read(shortChunk, 0, shortChunk.size)
+                    val readCount = try {
+                        audioRecord.read(shortChunk, 0, shortChunk.size)
+                    } catch (t: Throwable) {
+                        val err = formatThrowable(t)
+                        onStatusLog("AudioRecord read FAILED", err)
+                        onEngineError("AudioRecord read fail: ${t.message ?: t.javaClass.simpleName}")
+                        running.set(false)
+                        return@launch
+                    }
                     if (readCount > 0 && !paused.get()) {
                         for (i in 0 until readCount) {
                             floatChunk[i] = shortChunk[i] / 32768.0f
@@ -213,39 +301,62 @@ class SherpaWakeWordEngine(
                         val kws = spotter
                         val st = stream
                         if (kws != null && st != null) {
-                            val samples = if (readCount == floatChunk.size) floatChunk else floatChunk.copyOf(readCount)
-                            st.acceptWaveform(samples, SAMPLE_RATE)
-                            while (kws.isReady(st)) {
-                                kws.decode(st)
-                            }
-                            val result = kws.getResult(st)
-                            val keyword = result.keyword.trim()
-                            if (keyword.isNotEmpty()) {
-                                onStatusLog("KWS keyword detected event", "keyword='$keyword' | modelType=$MODEL_TYPE")
-                                kws.reset(st)
-                                paused.set(true)
-                                onKeywordDetected(keyword)
+                            try {
+                                val samples = if (readCount == floatChunk.size) floatChunk else floatChunk.copyOf(readCount)
+                                st.acceptWaveform(samples, SAMPLE_RATE)
+                                while (kws.isReady(st)) {
+                                    kws.decode(st)
+                                }
+                                val result = kws.getResult(st)
+                                val keyword = result.keyword.trim()
+                                if (keyword.isNotEmpty()) {
+                                    onStatusLog("KWS keyword detected event", "keyword='$keyword' | modelType=$MODEL_TYPE")
+                                    kws.reset(st)
+                                    paused.set(true)
+                                    onKeywordDetected(keyword)
+                                }
+                            } catch (t: Throwable) {
+                                val err = formatThrowable(t)
+                                Log.e(TAG, "KWS native decode error: $err", t)
+                                onStatusLog("KWS native decode FAILED", err)
+                                onEngineError("Wake word decode error: ${t.message ?: t.javaClass.simpleName}")
+                                running.set(false)
+                                return@launch
                             }
                         }
                     } else if (readCount < 0) {
                         onStatusLog("AudioRecord read error", "readCount=$readCount")
                     }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (running.get()) {
-                    onStatusLog("Wake word audio loop exception", "${e.javaClass.simpleName}: ${e.message}")
-                    onEngineError("Wake word audio error: ${e.message ?: "unknown"}")
+                    val err = formatThrowable(t)
+                    Log.e(TAG, "Wake word audio loop Throwable: $err", t)
+                    onStatusLog("Wake word audio loop FAILED", err)
+                    onEngineError("Wake word audio error: ${t.message ?: t.javaClass.simpleName}")
                 }
+                running.set(false)
             } finally {
-                audioRecord?.let {
-                    try {
-                        it.stop()
-                    } catch (_: Exception) {
-                    }
-                    it.release()
-                }
+                safeReleaseAudio(audioRecord)
             }
         }
+    }
+
+    private fun safeReleaseAudio(rec: AudioRecord?) {
+        if (rec == null) return
+        try {
+            rec.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            rec.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun formatThrowable(t: Throwable): String {
+        val causeText = t.cause?.let { " | cause=${it.javaClass.name}: ${it.message}" } ?: ""
+        return "${t.javaClass.name}: ${t.message ?: "no message"}$causeText"
     }
 
     fun pause() {
@@ -267,12 +378,12 @@ class SherpaWakeWordEngine(
         audioJob = null
         try {
             stream?.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         stream = null
         try {
             spotter?.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         spotter = null
     }

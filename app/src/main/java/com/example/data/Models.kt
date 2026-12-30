@@ -15,7 +15,10 @@ data class ApiConfig(
     val overlayXFraction: Float = 1.0f,
     val overlayYFraction: Float = 0.35f,
     val kwsThreshold: Float = 0.25f,
-    val kwsBoostScore: Float = 1.5f
+    val kwsBoostScore: Float = 1.5f,
+    val maxiStyle: String = "AUTO",
+    val hapticFeedbackEnabled: Boolean = true,
+    val reducedMotion: Boolean = false
 ) {
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
@@ -63,7 +66,9 @@ data class BrainResult(
     val reply: String,
     val intent: ParsedIntent? = null,
     val rawIntentJson: String? = null,
-    val source: String // "LOCAL_RULE" or "GEMINI"
+    val source: String, // "LOCAL_RULE" or "GEMINI"
+    val style: String? = null,
+    val emotion: String? = null
 )
 
 data class KwsModelInfo(

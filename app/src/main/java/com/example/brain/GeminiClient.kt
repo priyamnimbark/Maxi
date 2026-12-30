@@ -1,5 +1,6 @@
 package com.example.brain
 
+import android.util.Base64
 import com.example.data.ApiConfig
 import com.example.data.BrainResult
 import com.example.data.ChatMessageEntity
@@ -32,7 +33,9 @@ class GeminiClient {
     suspend fun chat(
         config: ApiConfig,
         userText: String,
-        history: List<ChatMessageEntity>
+        history: List<ChatMessageEntity>,
+        styleHint: MaxiStyle = MaxiStyle.FRIENDLY,
+        suggestedExpression: MaxiExpression = MaxiExpression.HAPPY
     ): Result<BrainResult> = withContext(Dispatchers.IO) {
         val apiKey = config.geminiApiKey.trim()
         if (apiKey.isEmpty()) {
@@ -50,7 +53,12 @@ class GeminiClient {
             for (msg in history.takeLast(8)) {
                 val role = if (msg.sender == ChatSender.USER.name) "user" else "model"
                 val text = if (role == "model") {
-                    JSONObject().put("reply", msg.text).put("intent", JSONObject.NULL).toString()
+                    JSONObject()
+                        .put("reply", msg.text)
+                        .put("style", styleHint.name)
+                        .put("emotion", suggestedExpression.name)
+                        .put("intent", JSONObject.NULL)
+                        .toString()
                 } else {
                     msg.text
                 }
@@ -66,12 +74,18 @@ class GeminiClient {
                     .put("parts", JSONArray().put(JSONObject().put("text", userText)))
             )
 
+            val fullInstruction = buildString {
+                append(SYSTEM_INSTRUCTION)
+                append("\n\n")
+                append(ExpressionStyleEngine.buildStyleDirective(styleHint, suggestedExpression))
+            }
+
             val payload = JSONObject()
                 .put(
                     "systemInstruction",
                     JSONObject().put(
                         "parts",
-                        JSONArray().put(JSONObject().put("text", SYSTEM_INSTRUCTION))
+                        JSONArray().put(JSONObject().put("text", fullInstruction))
                     )
                 )
                 .put("contents", contents)
@@ -79,7 +93,7 @@ class GeminiClient {
                     "generationConfig",
                     JSONObject()
                         .put("temperature", 0.5)
-                        .put("maxOutputTokens", 300)
+                        .put("maxOutputTokens", 320)
                         .put("responseMimeType", "application/json")
                 )
 
@@ -220,6 +234,118 @@ class GeminiClient {
         }
     }
 
+    /**
+     * Dekho Mode vision fallback: analyzes an in-memory JPEG screenshot when accessibility text
+     * is too sparse or meaningless. Uses the configured Gemini model from Settings.
+     */
+    suspend fun summarizeScreenWithImage(
+        config: ApiConfig,
+        packageName: String,
+        imageBytes: ByteArray,
+        hintText: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = config.geminiApiKey.trim()
+        if (apiKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("Gemini API key Settings me save karo pehle.")
+            )
+        }
+        if (imageBytes.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("Screenshot khali hai."))
+        }
+
+        val model = config.geminiModel.trim().ifBlank { ApiConfig.DEFAULT_GEMINI_MODEL }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+
+        try {
+            val base64Jpeg = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
+            val textPrompt = buildString {
+                append("App package: $packageName\n")
+                append("Explain what is visibly on this screen in 2 to 3 short Hinglish sentences and suggest one simple next step.")
+                if (hintText.isNotBlank()) {
+                    append("\nPartial accessibility hint (may be incomplete):\n")
+                    append(hintText.trim().take(400))
+                }
+            }
+
+            val parts = JSONArray()
+                .put(JSONObject().put("text", textPrompt))
+                .put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "image/jpeg")
+                            .put("data", base64Jpeg)
+                    )
+                )
+
+            val contents = JSONArray().put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", parts)
+            )
+
+            val payload = JSONObject()
+                .put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", SCREEN_IMAGE_SUMMARY_SYSTEM_INSTRUCTION))
+                    )
+                )
+                .put("contents", contents)
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.35)
+                        .put("maxOutputTokens", 260)
+                        .put("responseMimeType", "application/json")
+                )
+
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", apiKey)
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val errDetail = parseApiError(rawBody).ifBlank { "HTTP ${response.code}" }
+                    return@withContext Result.failure(IllegalStateException("Gemini vision error: $errDetail"))
+                }
+
+                val root = JSONObject(rawBody)
+                val candidateText = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text", "")
+                    .orEmpty()
+                    .trim()
+
+                if (candidateText.isEmpty()) {
+                    return@withContext Result.failure(IllegalStateException("Gemini vision ne khali jawab diya."))
+                }
+
+                val cleaned = stripCodeFences(candidateText)
+                val summary = try {
+                    JSONObject(cleaned).optString("summary_hinglish", "").trim()
+                } catch (_: Exception) {
+                    cleaned
+                }
+                if (summary.isEmpty()) {
+                    return@withContext Result.failure(IllegalStateException("Gemini vision summary khali thi."))
+                }
+                Result.success(summary.take(360))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun executeJsonRequest(
         config: ApiConfig,
         systemInstruction: String,
@@ -314,8 +440,13 @@ class GeminiClient {
 
         return try {
             val json = JSONObject(cleaned)
-            val reply = json.optString("reply", "").trim()
+            val rawReply = json.optString("reply", "").trim()
                 .ifBlank { "Samajh nahi aaya, ek baar phir bol do?" }
+            val reply = ExpressionStyleEngine.sanitizeVisibleReply(rawReply)
+                .ifBlank { "Samajh nahi aaya, ek baar phir bol do?" }
+
+            val style = json.optString("style", "").trim().ifBlank { null }
+            val emotion = json.optString("emotion", "").trim().ifBlank { null }
 
             val intentObj = json.optJSONObject("intent")
             val parsedIntent = if (intentObj != null) {
@@ -337,12 +468,14 @@ class GeminiClient {
                 reply = reply,
                 intent = parsedIntent,
                 rawIntentJson = intentObj?.toString(),
-                source = "GEMINI"
+                source = "GEMINI",
+                style = style,
+                emotion = emotion
             )
         } catch (_: Exception) {
             // Never execute any action from non-JSON text
             BrainResult(
-                reply = cleaned.take(240),
+                reply = ExpressionStyleEngine.sanitizeVisibleReply(cleaned).take(240),
                 intent = null,
                 rawIntentJson = null,
                 source = "GEMINI"
@@ -361,12 +494,15 @@ class GeminiClient {
     companion object {
         private val SYSTEM_INSTRUCTION = """
             You are Maxi, a warm, friendly female personal voice assistant on Android.
-            Always respond in short, natural Hinglish (Roman Hindi mixed with simple English). Keep replies concise (1-2 short sentences, voice-friendly, NO emojis).
+            Normally keep replies to 1 to 3 short lines, natural, voice-friendly, with correct punctuation and NO emojis.
+            Never include action objects, JSON, style labels, or emotion tags inside the "reply" field.
             Always output ONLY a strict JSON object with this exact shape:
-            {"reply":"<short Hinglish text>","intent":{"action":"<action_name_or_none>","target":"<optional>","value":"<optional>"}}
+            {"reply":"<clean visible text only>","style":"<FRIENDLY|FUNNY|POLITE|FORMAL|PROFESSIONAL|SERIOUS>","emotion":"<NEUTRAL|HAPPY|LAUGHING|FUNNY|BLUSH|SHY|SAD|CRYING|ANGRY|ANNOYED|POLITE|FORMAL|PROFESSIONAL|THINKING|CONFUSED|SURPRISED|EXCITED|PROUD|SLEEPY|SERIOUS>","intent":{"action":"<action_name_or_none>","target":"<optional>","value":"<optional>"}}
             Rules:
+            - Default tone is friendly/polite natural Roman Hinglish.
+            - Match conversation style: friendly dost talk (Roman Hinglish), joke/masti (funny only when fitting), compliment (blush/shy, no romantic roleplay), user sad/upset (sad, soft supportive, no jokes), user angry/abusive (polite, calm, no abuse, no fighting), email/interview/teacher/boss/application (formal/professional, clean punctuation, no slang), serious error (serious/thinking, direct clear steps), good news (excited/proud), confusing question (confused/thinking, one short clarifying question).
+            - Use ANGRY emotion only for playful nakhra, never real abuse.
             - For general chat/questions, set intent.action to "none".
-            - If user asks for a device action (e.g., volume_up, volume_down, torch_on, torch_off, silent_mode, vibrate_mode, open_app, web_search, youtube_search, youtube_play_index, spotify_play, whatsapp_message, whatsapp_location, phone_call, email_draft, screen_look, open_panel), return that intent JSON AND clearly say in reply if it belongs to Phase 2 or Phase 3 (not enabled yet in Phase 1).
             - Never invent fake completed actions.
             - Refuse OTP reading, Aadhaar/PAN, payments, UPI, banking screenshots, or job applications.
         """.trimIndent()
@@ -393,6 +529,17 @@ class GeminiClient {
             {"summary_hinglish":"<2-3 short Hinglish sentences>"}
             Rules:
             - Strictly base your summary ONLY on the provided text. Never invent facts, prices, names, or buttons not present.
+            - Keep it voice-friendly (2-3 short sentences max), NO emojis.
+        """.trimIndent()
+
+        private val SCREEN_IMAGE_SUMMARY_SYSTEM_INSTRUCTION = """
+            You are Maxi, a warm, concise female personal assistant on Android.
+            Look ONLY at the provided screenshot and optional hint text, then explain in short Hinglish what is clearly visible on screen and one simple next step.
+            Always output ONLY a strict JSON object with this exact shape:
+            {"summary_hinglish":"<2-3 short Hinglish sentences>"}
+            Rules:
+            - Never invent facts, prices, names, or buttons that are not clearly visible.
+            - If the screenshot is blank, too blurry, or unclear, say that honestly in Hinglish.
             - Keep it voice-friendly (2-3 short sentences max), NO emojis.
         """.trimIndent()
     }

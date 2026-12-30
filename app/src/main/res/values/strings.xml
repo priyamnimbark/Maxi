@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Maxi AI</string>
     <string name="notification_channel_name">Maxi AI Assistant</string>
-    <string name="notification_channel_desc">Keeps Maxi wake word listening and floating pill overlay active</string>
+    <string name="notification_channel_desc">Keeps Maxi wake word listening and floating Maxi mascot overlay active</string>
     <string name="accessibility_service_desc">Reads visible text only when you tap Maxi pill or Screen Dekho, and fills YouTube reply boxes without ever pressing Send.</string>
 </resources>

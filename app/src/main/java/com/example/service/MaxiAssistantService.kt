@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -17,6 +18,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.drawable.ShapeDrawable
+import android.graphics.drawable.shapes.RoundRectShape
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -29,14 +32,19 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.TextView
+import android.util.TypedValue
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.MaxiApplication
 import com.example.R
+import com.example.brain.ExpressionStyleEngine
+import com.example.brain.ExpressionStyleState
 import com.example.data.AssistantStatus
 import com.example.data.LogCategory
 import com.example.voice.SherpaWakeWordEngine
@@ -67,7 +75,12 @@ class MaxiAssistantService : Service() {
     private var overlayParams: WindowManager.LayoutParams? = null
     private val touchHandler = Handler(Looper.getMainLooper())
     private var pendingLongPress: Runnable? = null
+    private var edgeSnapAnimator: ValueAnimator? = null
     private var currentNotifText = "Maxi AI ready"
+    @Volatile
+    private var wakeStartInProgress = false
+    @Volatile
+    private var wakeFailedThisSession = false
 
     override fun onCreate() {
         super.onCreate()
@@ -89,9 +102,24 @@ class MaxiAssistantService : Service() {
             },
             onEngineError = { err ->
                 serviceScope.launch {
-                    app.repository.log(LogCategory.ERROR, "Wake word engine error", err)
-                    app.coordinator.updateServiceStatus(AssistantStatus.Error(err))
-                    updateNotification("Wake word error — tap to open")
+                    // Prevent repeated native failure / restart loops
+                    if (wakeFailedThisSession) return@launch
+                    wakeFailedThisSession = true
+                    wakeStartInProgress = false
+                    app.repository.log(
+                        LogCategory.ERROR,
+                        "Wake word auto-disabled due to error",
+                        err
+                    )
+                    app.securePrefs.setWakeWordEnabled(false)
+                    wakeEngine.release()
+                    val userMsg = "Wake word band kar diya: $err"
+                    app.coordinator.updateServiceStatus(AssistantStatus.Error(userMsg))
+                    if (mascotView != null) {
+                        updateNotification("Wake word off — tap mascot")
+                    } else {
+                        stopSelf()
+                    }
                 }
             }
         )
@@ -119,6 +147,13 @@ class MaxiAssistantService : Service() {
                     AssistantStatus.Idle -> "Wake word band hai - tap mascot"
                 }
                 updateNotification(notifText)
+            }
+        }
+
+        // Observe expression + talking style changes to update floating mascot expression and badge
+        serviceScope.launch {
+            app.coordinator.expressionState.collectLatest { exprState ->
+                mascotView?.updateExpressionState(exprState)
             }
         }
     }
@@ -197,30 +232,56 @@ class MaxiAssistantService : Service() {
 
         // Scan model files off the main thread before starting sherpa-onnx wake word
         if (wantWakeWord) {
-            serviceScope.launch {
-                val modelInfo = withContext(Dispatchers.IO) {
-                    app.kwsModelManager.refreshModelInfoAsync()
-                }
-                if (!modelInfo.isReady) {
-                    wakeEngine.release()
-                    app.repository.log(
-                        LogCategory.WAKE,
-                        "Wake word waiting — model files missing",
-                        "enc=${modelInfo.encoderFile.isNotEmpty()} dec=${modelInfo.decoderFile.isNotEmpty()} join=${modelInfo.joinerFile.isNotEmpty()} tokens=${modelInfo.tokensFile.isNotEmpty()} kw=${modelInfo.keywordsLine.isNotEmpty()}"
-                    )
-                    app.coordinator.updateServiceStatus(AssistantStatus.ModelMissing)
-                } else {
-                    val started = wakeEngine.start(
-                        modelInfo = modelInfo,
-                        boostScore = config.kwsBoostScore,
-                        threshold = config.kwsThreshold
-                    )
-                    if (started) {
-                        app.coordinator.updateServiceStatus(AssistantStatus.WakeListening)
+            if (!wakeStartInProgress && !wakeFailedThisSession && !wakeEngine.isRunning()) {
+                wakeStartInProgress = true
+                serviceScope.launch {
+                    try {
+                        val modelInfo = withContext(Dispatchers.IO) {
+                            app.kwsModelManager.refreshModelInfoAsync()
+                        }
+                        if (!modelInfo.isReady) {
+                            wakeEngine.release()
+                            app.repository.log(
+                                LogCategory.WAKE,
+                                "Wake word waiting — model files missing",
+                                "enc=${modelInfo.encoderFile.isNotEmpty()} dec=${modelInfo.decoderFile.isNotEmpty()} join=${modelInfo.joinerFile.isNotEmpty()} tokens=${modelInfo.tokensFile.isNotEmpty()} kw=${modelInfo.keywordsLine.isNotEmpty()}"
+                            )
+                            app.coordinator.updateServiceStatus(AssistantStatus.ModelMissing)
+                        } else {
+                            val started = wakeEngine.start(
+                                modelInfo = modelInfo,
+                                boostScore = config.kwsBoostScore,
+                                threshold = config.kwsThreshold
+                            )
+                            if (started) {
+                                app.coordinator.updateServiceStatus(AssistantStatus.WakeListening)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        val err = "${t.javaClass.simpleName}: ${t.message ?: "unexpected wake word failure"}"
+                        wakeFailedThisSession = true
+                        app.repository.log(
+                            LogCategory.ERROR,
+                            "Wake word auto-disabled due to crash",
+                            err
+                        )
+                        app.securePrefs.setWakeWordEnabled(false)
+                        wakeEngine.release()
+                        app.coordinator.updateServiceStatus(AssistantStatus.Error("Wake word band kar diya: $err"))
+                        if (mascotView != null) {
+                            updateNotification("Wake word off — tap mascot")
+                        } else {
+                            stopSelf()
+                        }
+                    } finally {
+                        wakeStartInProgress = false
                     }
                 }
             }
         } else {
+            // Reset failure guard when wake word is turned off so a fresh manual toggle can retry
+            wakeFailedThisSession = false
+            wakeStartInProgress = false
             wakeEngine.release()
             app.coordinator.updateServiceStatus(AssistantStatus.Idle)
         }
@@ -268,6 +329,8 @@ class MaxiAssistantService : Service() {
                 val bounds = getOverlayBounds(widthPx, heightPx)
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        edgeSnapAnimator?.cancel()
+                        edgeSnapAnimator = null
                         startX = params.x
                         startY = params.y
                         touchX = event.rawX
@@ -315,18 +378,40 @@ class MaxiAssistantService : Service() {
                             // Single tap: Screen Dekho / YouTube Comment War Mode
                             app.coordinator.triggerScreenUnderstanding()
                         } else {
-                            // Snap cleanly inside left or right screen bounds and persist fractions
+                            // Snap smoothly to nearest horizontal edge inside screen bounds and persist fractions
                             val mid = (bounds.minX + bounds.maxX) / 2
-                            params.x = if (params.x < mid) bounds.minX else bounds.maxX
-                            params.y = params.y.coerceIn(bounds.minY, bounds.maxY)
-                            try {
-                                windowManager?.updateViewLayout(v, params)
-                            } catch (_: Exception) {
+                            val targetX = if (params.x < mid) bounds.minX else bounds.maxX
+                            val targetY = params.y.coerceIn(bounds.minY, bounds.maxY)
+                            val reducedMotion = app.securePrefs.getCurrentConfig().reducedMotion
+                            params.y = targetY
+                            edgeSnapAnimator?.cancel()
+                            if (reducedMotion || abs(targetX - params.x) <= 2) {
+                                params.x = targetX
+                                try {
+                                    windowManager?.updateViewLayout(v, params)
+                                } catch (_: Exception) {
+                                }
+                            } else {
+                                val startSnapX = params.x
+                                edgeSnapAnimator = ValueAnimator.ofInt(startSnapX, targetX).apply {
+                                    duration = 220L
+                                    interpolator = OvershootInterpolator(0.85f)
+                                    addUpdateListener { anim ->
+                                        val nextX = (anim.animatedValue as Int).coerceIn(bounds.minX, bounds.maxX)
+                                        params.x = nextX
+                                        try {
+                                            windowManager?.updateViewLayout(v, params)
+                                        } catch (_: Exception) {
+                                            anim.cancel()
+                                        }
+                                    }
+                                    start()
+                                }
                             }
                             val xRange = (bounds.maxX - bounds.minX).coerceAtLeast(1)
                             val yRange = (bounds.maxY - bounds.minY).coerceAtLeast(1)
-                            val xFrac = ((params.x - bounds.minX).toFloat() / xRange).coerceIn(0f, 1f)
-                            val yFrac = ((params.y - bounds.minY).toFloat() / yRange).coerceIn(0f, 1f)
+                            val xFrac = ((targetX - bounds.minX).toFloat() / xRange).coerceIn(0f, 1f)
+                            val yFrac = ((targetY - bounds.minY).toFloat() / yRange).coerceIn(0f, 1f)
                             serviceScope.launch {
                                 app.securePrefs.saveOverlayPosition(xFrac, yFrac)
                             }
@@ -407,6 +492,8 @@ class MaxiAssistantService : Service() {
     }
 
     private fun removeOverlayMascot() {
+        edgeSnapAnimator?.cancel()
+        edgeSnapAnimator = null
         pendingLongPress?.let { touchHandler.removeCallbacks(it) }
         pendingLongPress = null
         val v = mascotView ?: return
@@ -485,18 +572,28 @@ class MaxiAssistantService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
-     * Transparent floating mascot overlay displaying the exact maxi_mascot.png artwork.
-     * No circular crop, no white background, no card background.
+     * Transparent floating mascot overlay displaying the resolved expression drawable
+     * (falling back safely to maxi_mascot.png) with a compact flat expression/style badge.
+     * No circular crop, no white background, no card background around the character.
      */
     private class MaxiMascotOverlayView(context: Context) : FrameLayout(context) {
         private val statusDot = StatusDotView(context)
+        private val imageView = ImageView(context)
+        private val badgeView = TextView(context)
+        private var lastExprName: String? = null
 
         init {
+            background = null
             setBackgroundColor(Color.TRANSPARENT)
+            setWillNotDraw(true)
+            clipChildren = false
+            clipToPadding = false
 
-            val imageView = ImageView(context).apply {
+            imageView.apply {
                 setImageResource(R.drawable.maxi_mascot)
                 scaleType = ImageView.ScaleType.FIT_CENTER
+                adjustViewBounds = true
+                background = null
                 setBackgroundColor(Color.TRANSPARENT)
                 contentDescription = "Maxi AI mascot"
             }
@@ -505,18 +602,69 @@ class MaxiAssistantService : Service() {
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             )
 
-            val dotSizePx = (11 * resources.displayMetrics.density).toInt()
-            val dotMarginPx = (4 * resources.displayMetrics.density).toInt()
+            val density = resources.displayMetrics.density
+            val dotSizePx = (11 * density).toInt()
+            val dotMarginPx = (4 * density).toInt()
             val dotParams = LayoutParams(dotSizePx, dotSizePx, Gravity.TOP or Gravity.END).apply {
                 topMargin = dotMarginPx
                 marginEnd = dotMarginPx
             }
             statusDot.visibility = View.GONE
             addView(statusDot, dotParams)
+
+            // Compact rounded flat Dark Forest pill badge showing current expression/style label (no gradient, no emoji)
+            val badgeRadius = 8f * density
+            val badgeBg = ShapeDrawable(
+                RoundRectShape(
+                    floatArrayOf(
+                        badgeRadius, badgeRadius,
+                        badgeRadius, badgeRadius,
+                        badgeRadius, badgeRadius,
+                        badgeRadius, badgeRadius
+                    ),
+                    null,
+                    null
+                )
+            ).apply {
+                paint.color = 0xD90D1107.toInt()
+                paint.isAntiAlias = true
+            }
+            badgeView.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+                setTextColor(0xFFB6E619.toInt())
+                background = badgeBg
+                val padH = (6 * density).toInt()
+                val padV = (1.5f * density).toInt()
+                setPadding(padH, padV, padH, padV)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                text = "Neutral"
+            }
+            val badgeParams = LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = (1 * density).toInt()
+            }
+            addView(badgeView, badgeParams)
         }
 
         fun updateVisualState(isListening: Boolean, isBusy: Boolean) {
             statusDot.setState(isListening = isListening, isBusy = isBusy)
+        }
+
+        fun updateExpressionState(state: ExpressionStyleState) {
+            val (resId, _) = ExpressionStyleEngine.resolveDrawableRes(context, state.expression)
+            imageView.setImageResource(resId)
+            badgeView.text = state.shortBadgeText
+            if (lastExprName != null && lastExprName != state.expression.name) {
+                imageView.animate().cancel()
+                imageView.scaleX = 0.9f
+                imageView.scaleY = 0.9f
+                imageView.animate().scaleX(1f).scaleY(1f).setDuration(180L).start()
+            }
+            lastExprName = state.expression.name
         }
     }
 

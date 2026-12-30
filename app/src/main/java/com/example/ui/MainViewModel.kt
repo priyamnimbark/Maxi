@@ -9,7 +9,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.MaxiApplication
+import com.example.brain.ExpressionStyleState
+import com.example.brain.ManualCheckItem
+import com.example.brain.MaxiStyle
 import com.example.brain.ScreenModeState
+import com.example.brain.SelfTestCheckItem
+import com.example.brain.SelfTestEngine
 import com.example.data.ApiConfig
 import com.example.data.AssistantStatus
 import com.example.data.ChatMessageEntity
@@ -33,6 +38,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val config: StateFlow<ApiConfig> = app.securePrefs.configFlow
     val assistantStatus: StateFlow<AssistantStatus> = app.coordinator.status
     val screenModeState: StateFlow<ScreenModeState> = app.coordinator.screenModeState
+    val expressionState: StateFlow<ExpressionStyleState> = app.coordinator.expressionState
     val modelInfo: StateFlow<KwsModelInfo> = app.kwsModelManager.modelInfo
     val downloadState: StateFlow<ModelDownloadState> = app.kwsModelManager.downloadState
 
@@ -58,6 +64,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _testingApi = MutableStateFlow(false)
     val testingApi: StateFlow<Boolean> = _testingApi.asStateFlow()
+
+    private val selfTestEngine = SelfTestEngine(app)
+
+    private val _selfTestChecks = MutableStateFlow(selfTestEngine.initialChecks())
+    val selfTestChecks: StateFlow<List<SelfTestCheckItem>> = _selfTestChecks.asStateFlow()
+
+    private val _manualChecklist = MutableStateFlow(selfTestEngine.loadManualChecklist())
+    val manualChecklist: StateFlow<List<ManualCheckItem>> = _manualChecklist.asStateFlow()
+
+    private val _selfTestRunning = MutableStateFlow(false)
+    val selfTestRunning: StateFlow<Boolean> = _selfTestRunning.asStateFlow()
+
+    private val _geminiTestRunning = MutableStateFlow(false)
+    val geminiTestRunning: StateFlow<Boolean> = _geminiTestRunning.asStateFlow()
+
+    private val _serviceTestRunning = MutableStateFlow(false)
+    val serviceTestRunning: StateFlow<Boolean> = _serviceTestRunning.asStateFlow()
+
+    private val _selfTestFeedback = MutableStateFlow<String?>(null)
+    val selfTestFeedback: StateFlow<String?> = _selfTestFeedback.asStateFlow()
 
     fun setLogFilter(category: String?) {
         _selectedLogFilter.value = category
@@ -191,6 +217,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setMaxiStyle(styleName: String) {
+        viewModelScope.launch {
+            val style = MaxiStyle.fromString(styleName)
+            app.securePrefs.setMaxiStyle(style.name)
+            app.coordinator.syncStyleFromSettings(style.name)
+            app.repository.log(
+                LogCategory.SYSTEM,
+                "Maxi Style updated in Settings",
+                "style=${style.name}"
+            )
+        }
+    }
+
+    fun setHapticFeedbackEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            app.securePrefs.setHapticFeedbackEnabled(enabled)
+        }
+    }
+
+    fun setReducedMotion(enabled: Boolean) {
+        viewModelScope.launch {
+            app.securePrefs.setReducedMotion(enabled)
+        }
+    }
+
     fun downloadKwsModel() {
         viewModelScope.launch {
             val cfg = config.value
@@ -256,5 +307,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             app.repository.clearChat()
         }
+    }
+
+    fun runSelfTest() {
+        if (_selfTestRunning.value || _geminiTestRunning.value || _serviceTestRunning.value) return
+        viewModelScope.launch {
+            _selfTestRunning.value = true
+            _selfTestFeedback.value = null
+            try {
+                val updated = selfTestEngine.runAllChecks(_selfTestChecks.value)
+                _selfTestChecks.value = updated
+            } finally {
+                _selfTestRunning.value = false
+            }
+        }
+    }
+
+    fun runGeminiSelfTest() {
+        if (_selfTestRunning.value || _geminiTestRunning.value || _serviceTestRunning.value) return
+        viewModelScope.launch {
+            _geminiTestRunning.value = true
+            try {
+                val result = selfTestEngine.runGeminiNetworkCheck()
+                _selfTestChecks.value = _selfTestChecks.value.map {
+                    if (it.id == result.id) result else it
+                }
+            } finally {
+                _geminiTestRunning.value = false
+            }
+        }
+    }
+
+    fun runServiceToggleSelfTest() {
+        if (_selfTestRunning.value || _geminiTestRunning.value || _serviceTestRunning.value) return
+        viewModelScope.launch {
+            _serviceTestRunning.value = true
+            try {
+                val result = selfTestEngine.runServiceStartStopCheck()
+                _selfTestChecks.value = _selfTestChecks.value.map {
+                    if (it.id == result.id) result else it
+                }
+            } finally {
+                _serviceTestRunning.value = false
+            }
+        }
+    }
+
+    fun toggleManualCheck(key: String, checked: Boolean) {
+        _manualChecklist.value = selfTestEngine.saveManualCheck(key, checked)
+    }
+
+    fun buildSelfTestReportText(): String {
+        return selfTestEngine.buildSanitizedReport(
+            checks = _selfTestChecks.value,
+            manualItems = _manualChecklist.value
+        )
+    }
+
+    fun clearSelfTestFeedback() {
+        _selfTestFeedback.value = null
     }
 }
