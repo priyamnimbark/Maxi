@@ -1,0 +1,6 @@
+{
+  "name": "Maxi AI",
+  "description": "Personal offline wake-word Android voice assistant with Hinglish Gemini chat, Azure SwaraNeural TTS, floating pill mascot, and Room event logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
